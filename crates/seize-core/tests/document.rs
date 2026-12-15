@@ -172,3 +172,21 @@ fn undo_is_bounded() {
     }
     assert_eq!(undone, seize_core::document::UNDO_LIMIT);
 }
+
+#[test]
+fn every_change_to_the_bytes_counts_even_joined_typing() {
+    use seize_core::document::Kind;
+    let mut doc = seize_core::Document::from_bytes(vec![0; 4]);
+    assert_eq!(doc.changes(), 0);
+    doc.set_byte(0, 0x10, Kind::Typing, 0, 0);
+    doc.amend_byte(0, 0x1b, Kind::Typing, 0, 1);
+    doc.set_byte(1, 0x20, Kind::Typing, 1, 1);
+    assert_eq!(doc.changes(), 3, "one undo step, three changes");
+    doc.undo();
+    assert_eq!(doc.changes(), 4);
+    doc.redo();
+    assert_eq!(doc.changes(), 5);
+    doc.undo();
+    doc.undo();
+    assert_eq!(doc.changes(), 6, "nothing left to undo changes nothing");
+}

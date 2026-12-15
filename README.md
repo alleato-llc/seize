@@ -23,6 +23,10 @@ A no-frills hex editor, for developers. *Seize* is sixteen in French.
 - **Bytes coloured by kind** (zero, text, whitespace, control, high) so
   structure shows before you read it; edited bytes are underlined; the
   file's kind is named from its signature.
+- **The file's fields**, from a [Kaitai Struct](https://kaitai.io) format:
+  a PNG's chunks, an ELF's headers, a ZIP's entries, each a name over its
+  bytes, following the cursor and read again as you edit. See
+  [File structure](#file-structure).
 
 ## The window
 
@@ -53,6 +57,12 @@ The same grid, inspector, find and go to, for when there is no window
 ^R Overwrite or Insert, ^C copy, ^K copy as, ^V paste, ^Z/^Y undo/redo,
 ^W bytes a row, ^E byte order. Copies also go to your terminal's clipboard
 (OSC 52), and pasting into the terminal pastes into the file.
+
+^T shows the file's fields in place of the inspector: the field at the
+cursor is picked, its bytes shaded, and what it is said below. Alt+↑/↓ go
+to the previous or next field, ^L selects the field (again: the field
+around it), and ^D names the format to read by (an id or a `.ksy` file;
+empty to find it from the file again).
 
 ## The command line
 

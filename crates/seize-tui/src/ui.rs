@@ -1,5 +1,5 @@
-//! A frame drawn from [`App`]: the title, the grid, the inspector beside it
-//! when the terminal is wide enough, the status line (or the prompt) and a
+//! A frame drawn from [`App`]: the title, the grid, the inspector or the
+//! file's fields beside it when the terminal is wide enough, the status line (or the prompt) and a
 //! line of keys. Drawing only; nothing here decides anything.
 
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -10,13 +10,19 @@ use ratatui::Frame;
 use seize_core::dump::{self, Class};
 use seize_core::Pane;
 
-use crate::app::{App, Tone};
+use crate::app::{App, Side, Tone};
 
 /// Columns the inspector takes, when there is room for it.
 pub const INSPECTOR: u16 = 38;
 
 /// The keys line.
 const KEYS: &str = " ^S save ^Q quit ^F find ^N/^P next ^G go to Tab hex/text ^R insert ^C/^K copy ^V paste ^Z/^Y undo ^W width ^E endian";
+
+/// The keys line while the fields are shown.
+const FIELD_KEYS: &str = " ^T inspector  Alt+\u{2191}/\u{2193} previous/next field  ^L select field (again: the one around it)  ^D format";
+
+/// The background of the bytes of the field picked.
+const FIELD_BG: Color = Color::Indexed(238);
 
 /// How many rows of bytes fit in a terminal `height` lines tall: all but
 /// the title, the column header, the status line and the keys.
@@ -72,7 +78,10 @@ pub fn render(app: &App, frame: &mut Frame) {
     };
     render_grid(app, frame, grid, digits);
     if let Some(side) = side {
-        render_inspector(app, frame, side);
+        match app.side {
+            Side::Inspector => render_inspector(app, frame, side),
+            Side::Fields => render_fields(app, frame, side),
+        }
     }
 
     let line = match app.prompt_label() {
@@ -98,8 +107,12 @@ pub fn render(app: &App, frame: &mut Frame) {
         }
     };
     frame.render_widget(Paragraph::new(line), status);
+    let keys_text = match app.side {
+        Side::Inspector => KEYS,
+        Side::Fields => FIELD_KEYS,
+    };
     frame.render_widget(
-        Paragraph::new(KEYS).style(Style::new().fg(Color::DarkGray)),
+        Paragraph::new(keys_text).style(Style::new().fg(Color::DarkGray)),
         keys,
     );
 }
@@ -114,6 +127,8 @@ fn render_grid(app: &App, frame: &mut Frame, area: Rect, digits: usize) {
     let selection = e.selection();
     let matches = app.visible_matches();
     let selected = |at: u64| selection.as_ref().is_some_and(|r| r.contains(&at));
+    let field = app.field_span();
+    let in_field = |at: u64| field.as_ref().is_some_and(|r| r.contains(&at));
     let matched = |at: u64| matches.iter().any(|r| r.contains(&at));
 
     let mut lines = Vec::with_capacity(area.height as usize);
@@ -182,6 +197,8 @@ fn render_grid(app: &App, frame: &mut Frame, area: Rect, digits: usize) {
                 style = style.bg(Color::Blue).fg(Color::White);
             } else if matched(at) {
                 style = style.bg(Color::Yellow).fg(Color::Black);
+            } else if in_field(at) {
+                style = style.bg(FIELD_BG);
             }
             let (hex_style, text_style) = if at == cursor {
                 let lit = style.add_modifier(Modifier::REVERSED);
@@ -237,11 +254,131 @@ fn render_inspector(app: &App, frame: &mut Frame, area: Rect) {
             Span::styled(value, style),
         ]));
     }
-    let title = format!(" Inspector ({}) ", e.endian().short());
+    let title = format!(" Inspector ({})  ^T fields ", e.endian().short());
     frame.render_widget(
         Paragraph::new(lines).block(Block::new().borders(Borders::LEFT).title(title)),
         area,
     );
+}
+
+/// The file's fields, as rows round the one picked, and below them what
+/// the picked one is.
+fn render_fields(app: &App, frame: &mut Frame, area: Rect) {
+    let dim = Style::new().fg(Color::DarkGray);
+    let room = area.width.saturating_sub(1) as usize;
+    let fit = |text: String| -> String {
+        if text.chars().count() > room {
+            let mut cut: String = text.chars().take(room.saturating_sub(1)).collect();
+            cut.push('\u{2026}');
+            cut
+        } else {
+            text
+        }
+    };
+    let outline = app.outline.as_ref();
+    let tree = outline.and_then(|o| o.tree());
+    let title = match tree {
+        Some(t) => format!(" Fields: {} ", t.format),
+        None => " Fields ".to_string(),
+    };
+    let block = Block::new().borders(Borders::LEFT).title(title);
+    let Some(tree) = tree else {
+        let why = outline
+            .and_then(|o| o.why_none())
+            .unwrap_or("Reading\u{2026}");
+        let lines = vec![
+            Line::raw(fit(why.to_string())),
+            Line::styled(fit("^D to name a format".into()), dim),
+        ];
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+        return;
+    };
+    let outline = outline.expect("there is a tree");
+    let rows = outline.rows();
+    let picked = outline.picked();
+    // Room for the rows, and four lines about the field picked.
+    let height = area.height as usize;
+    let about = 4.min(height.saturating_sub(1));
+    let fits = height.saturating_sub(about).max(1);
+    let at = picked
+        .and_then(|p| rows.iter().position(|r| r.index == p))
+        .unwrap_or(0);
+    let top = at
+        .saturating_sub(fits / 2)
+        .min(rows.len().saturating_sub(fits));
+    let mut lines = Vec::with_capacity(height);
+    for row in rows.iter().skip(top).take(fits) {
+        let node = &tree.nodes[row.index];
+        let mark = match (row.has_fields, row.open) {
+            (true, true) => "\u{25be} ",
+            (true, false) => "\u{25b8} ",
+            _ => "  ",
+        };
+        let value = tree.show(row.index);
+        let mut text = format!("{}{mark}{}", " ".repeat(row.depth), node.name);
+        if !value.is_empty() {
+            text.push_str(" = ");
+            text.push_str(&value);
+        }
+        let mut style = Style::new();
+        if node.problem.is_some() {
+            style = style.fg(Color::Red);
+        }
+        if Some(row.index) == picked {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        lines.push(Line::styled(fit(text), style));
+    }
+    while lines.len() < fits {
+        lines.push(Line::raw(""));
+    }
+    if let Some(p) = picked {
+        let node = &tree.nodes[p];
+        let size = node.range.end - node.range.start;
+        let place = match &node.bits {
+            Some(b) => format!(
+                "{} bits at {:#x}.{}",
+                b.end - b.start,
+                b.start / 8,
+                b.start % 8
+            ),
+            None => format!("{size} bytes at {:#x}", node.range.start),
+        };
+        lines.push(Line::raw(fit(tree.path(p))));
+        lines.push(Line::styled(
+            fit(format!("{}  \u{00b7}  {place}", node.ty)),
+            dim,
+        ));
+        match (&node.problem, &node.doc) {
+            (Some(problem), _) => lines.push(Line::styled(
+                fit(format!("! {problem}")),
+                Style::new().fg(Color::Red),
+            )),
+            (None, Some(doc)) => {
+                let first = doc.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                lines.push(Line::styled(fit(first.trim().to_string()), dim));
+            }
+            _ => {}
+        }
+    }
+    if picked.is_none() {
+        // Nothing at the cursor: say the first thing that went wrong.
+        if let Some(i) = tree.problems().next() {
+            let problem = tree.nodes[i].problem.as_deref().unwrap_or("");
+            lines.push(Line::raw(fit(tree.path(i))));
+            lines.push(Line::styled(
+                fit(format!("! {problem}")),
+                Style::new().fg(Color::Red),
+            ));
+        }
+    }
+    if let Some(why) = &tree.stopped {
+        lines.push(Line::styled(
+            fit(format!("! {why}")),
+            Style::new().fg(Color::Red),
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 /// The inspector's names, short enough for a terminal column.

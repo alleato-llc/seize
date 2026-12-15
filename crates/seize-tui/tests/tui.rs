@@ -223,3 +223,112 @@ fn width_and_endian() {
         assert_eq!(s.app.editor.width(), expected);
     }
 }
+
+/// A gzip header naming `notes.txt`, then a body, its CRC and length.
+fn gzip() -> Vec<u8> {
+    let mut b = vec![0x1f, 0x8b, 8, 0b1000, 0x78, 0x56, 0x34, 0x12, 0, 3];
+    b.extend_from_slice(b"notes.txt\0");
+    b.extend_from_slice(&[0xcb, 0x48, 0, 0, 0x20, 0x30, 0x3a, 0x36, 6, 0, 0, 0]);
+    b
+}
+
+#[test]
+fn the_fields_follow_the_cursor() {
+    let mut s = Session::with_fields("a.gz", &gzip());
+    assert!(
+        s.shows("^T fields"),
+        "the inspector says how to see the fields"
+    );
+    s.ctrl('t');
+    assert!(s.shows(" Fields: gzip "));
+    assert!(s.shows("magic = 1f 8b (2 bytes)"));
+    // The field at the cursor is picked, and what it is is said below.
+    s.app.editor.move_to(5, false);
+    s.press(KeyCode::Right);
+    let screen = s.screen(120, 30);
+    assert!(
+        screen
+            .iter()
+            .any(|l| l.contains("u4le  \u{00b7}  4 bytes at 0x4")),
+        "{screen:#?}"
+    );
+    assert!(screen
+        .iter()
+        .any(|l| l.contains("mod_time = 305419896 (0x12345678)")));
+    // Inside a struct: it opens, and a bit field says which bits.
+    s.app.editor.move_to(3, false);
+    s.press(KeyCode::Esc);
+    assert!(s.shows("\u{25be} flags"));
+    assert!(s.shows("1 bits at 0x3.7"), "the last of flags' bits");
+    s.ctrl('t');
+    assert!(s.shows("Inspector (LE)"));
+}
+
+#[test]
+fn alt_arrows_go_field_to_field_and_ctrl_l_selects_one() {
+    let mut s = Session::with_fields("a.gz", &gzip());
+    s.alt_key(KeyCode::Down);
+    assert_eq!(s.app.editor.cursor(), 2, "compression_method");
+    s.alt_key(KeyCode::Down);
+    s.alt_key(KeyCode::Down);
+    assert_eq!(s.app.editor.cursor(), 4, "mod_time, past the flags' bits");
+    s.alt_key(KeyCode::Up);
+    assert_eq!(s.app.editor.cursor(), 3);
+    s.app.editor.move_to(5, false);
+    s.press(KeyCode::Esc);
+    s.ctrl('l');
+    assert_eq!(s.app.editor.selection(), Some(4..8));
+    assert!(s.shows("mod_time: 4 bytes at 0x4"));
+    // Again on a bit field: the struct around it.
+    s.app.editor.move_to(3, false);
+    s.press(KeyCode::Esc);
+    s.ctrl('l');
+    assert_eq!(s.app.editor.selection(), Some(3..4));
+    s.ctrl('l');
+    assert!(s.shows("flags: 1 bytes at 0x3"), "{:#?}", s.screen(120, 30));
+    // A copy of the selected field copies its bytes.
+    s.app.editor.move_to(4, false);
+    s.press(KeyCode::Esc);
+    s.ctrl('l');
+    s.ctrl('c');
+    assert_eq!(s.app.clipboard.as_deref(), Some("78 56 34 12"));
+}
+
+#[test]
+fn an_edit_reads_the_fields_again() {
+    let mut s = Session::with_fields("a.gz", &gzip());
+    s.ctrl('t');
+    s.app.editor.move_to(9, false);
+    s.press(KeyCode::Esc);
+    assert!(s.shows("os = unix (3)"));
+    s.type_text("0b");
+    assert!(s.shows("os = ntfs (11)"), "read again after the edit");
+    s.ctrl('z');
+    assert!(s.shows("os = unix (3)"), "undo reads them again too");
+}
+
+#[test]
+fn a_format_can_be_named() {
+    let mut s = Session::with_fields("data", &[1, 2, 3, 4]);
+    s.ctrl('t');
+    assert!(s.shows("No format fits this file"));
+    let ksy = s.path("pair.ksy");
+    std::fs::write(
+        &ksy,
+        "meta: {id: pair, endian: be}\nseq: [{id: a, type: u2}, {id: b, type: u2}]",
+    )
+    .unwrap();
+    s.ctrl('d');
+    assert_eq!(s.app.prompt, Some(Prompt::Format));
+    s.answer(&ksy.to_string_lossy());
+    assert!(s.shows("Fields read as pair"));
+    assert!(s.shows(" Fields: pair "));
+    assert!(s.shows("b = 772 (0x304)"));
+    // Empty: from the file again, which no format fits.
+    s.ctrl('d');
+    for _ in 0..4 {
+        s.press(KeyCode::Backspace);
+    }
+    s.answer("");
+    assert_eq!(s.app.refusal(), Some("No format fits this file"));
+}

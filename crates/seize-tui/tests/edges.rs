@@ -286,3 +286,67 @@ fn a_paste_that_is_not_hex_in_the_hex_column_is_refused() {
     assert!(s.app.refusal().unwrap().contains("empty"));
     assert_eq!(s.bytes(), b"ab");
 }
+
+#[test]
+fn the_fields_at_any_terminal_size_and_with_no_format() {
+    let mut s = Session::with_fields("a.bin", &[0x41; 1000]);
+    s.ctrl('t');
+    for (w, h) in [(1, 1), (10, 3), (40, 6), (120, 5), (300, 100)] {
+        assert_eq!(s.screen(w, h).len(), h as usize);
+    }
+    assert!(s.shows("No format fits this file"));
+    assert!(s.shows("^D to name a format"));
+    s.alt_key(KeyCode::Down);
+    assert_eq!(
+        s.app.refusal(),
+        Some("No format fits this file: ^D to name a format")
+    );
+    assert_eq!(s.app.editor.cursor(), 0);
+    s.ctrl('l');
+    assert_eq!(
+        s.app.refusal(),
+        Some("No format fits this file: ^D to name a format")
+    );
+    assert_eq!(s.app.editor.selection(), None);
+    s.ctrl('d');
+    s.answer("nope");
+    assert_eq!(s.app.refusal(), Some("There is no format 'nope'"));
+}
+
+#[test]
+fn stepping_past_the_first_and_last_field_is_refused() {
+    let mut s = Session::with_fields("a.gz", &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3]);
+    s.alt_key(KeyCode::Up);
+    assert_eq!(s.app.refusal(), Some("No field before this one"));
+    s.app.editor.move_to(9, false);
+    s.press(KeyCode::Esc);
+    s.alt_key(KeyCode::Down);
+    assert_eq!(s.app.refusal(), Some("No field after this one"));
+    // An empty file: a format may be named, and says why nothing is read.
+    let mut empty = Session::with_fields("empty", &[]);
+    empty.ctrl('d');
+    empty.answer("gzip");
+    assert_eq!(empty.app.refusal(), None);
+    assert!(
+        empty.shows("needs 2 bytes, but only 0 left"),
+        "{:#?}",
+        empty.screen(120, 30)
+    );
+}
+
+#[test]
+fn a_broken_format_of_your_own_is_said_when_the_fields_are_first_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("bad.ksy"), "meta: {id: Bad}").unwrap();
+    // The formats are read from the folder the first time they are needed.
+    std::env::set_var("SEIZE_FORMATS", dir.path());
+    let mut s = Session::with(&[0x1f, 0x8b]);
+    s.ctrl('t');
+    std::env::remove_var("SEIZE_FORMATS");
+    let said = s.app.refusal().unwrap_or_default().to_string();
+    assert!(said.starts_with("Skipped a format: "), "{said}");
+    assert!(
+        said.ends_with("bad.ksy: meta.id: 'Bad' is not an id"),
+        "{said}"
+    );
+}

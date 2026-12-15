@@ -48,6 +48,8 @@ pub struct Document {
     revision: u64,
     next_revision: u64,
     saved: Option<u64>,
+    /// How many times the bytes have changed, undo and redo included.
+    changes: u64,
     /// The last edit's kind and the offset where the next edit of that kind
     /// would join it.
     last: Option<(Kind, u64)>,
@@ -82,6 +84,7 @@ impl Document {
             revision: 0,
             next_revision: 1,
             saved: saved.then_some(0),
+            changes: 0,
             last: None,
         }
     }
@@ -109,6 +112,14 @@ impl Document {
             .and_then(Path::file_name)
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".to_string())
+    }
+
+    /// How many times the bytes have changed: every edit, undo and redo
+    /// counts, a keystroke that joins the step before included. What was
+    /// worked out from the bytes at one count still holds while it is the
+    /// same. Another document counts from 0 too.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     /// Whether there are changes that are not in the file. A document that
@@ -148,6 +159,7 @@ impl Document {
         }
         self.redo.clear();
         self.last = Some((kind, joins_at));
+        self.changes += 1;
     }
 
     /// Insert `bytes` at `at`.
@@ -185,6 +197,7 @@ impl Document {
         match self.last {
             Some((last, _)) if last == kind && self.redo.is_empty() => {
                 self.last = Some((kind, then));
+                self.changes += 1;
             }
             _ => self.begin(kind, at, cursor, then),
         }
@@ -223,6 +236,7 @@ impl Document {
         };
         self.buffer.restore(step.before);
         self.revision = step.revision;
+        self.changes += 1;
         self.redo.push(now);
         self.last = None;
         Some(step.cursor)
@@ -239,6 +253,7 @@ impl Document {
         };
         self.buffer.restore(step.before);
         self.revision = step.revision;
+        self.changes += 1;
         self.undo.push(now);
         self.last = None;
         Some(step.cursor)

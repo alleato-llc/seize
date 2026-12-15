@@ -62,6 +62,29 @@ impl Session {
             .handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT));
     }
 
+    /// A key with Alt held (Alt+Up, Alt+Down).
+    pub fn alt_key(&mut self, code: KeyCode) {
+        self.app.handle_key(KeyEvent::new(code, KeyModifiers::ALT));
+    }
+
+    /// A session with `bytes` open as `name`, its fields read by the
+    /// built-in formats only (never the user's own folder).
+    pub fn with_fields(name: &str, bytes: &[u8]) -> Session {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let app = App::new().with_formats(seize_core::structure::Formats::builtin());
+        let mut s = Session { app, dir };
+        s.open(&path);
+        s
+    }
+
+    /// Open `path` with Ctrl+O, as a person would.
+    pub fn open(&mut self, path: &std::path::Path) {
+        self.ctrl('o');
+        self.answer(&path.to_string_lossy());
+    }
+
     pub fn type_text(&mut self, text: &str) {
         for c in text.chars() {
             self.press(KeyCode::Char(c));

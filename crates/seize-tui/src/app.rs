@@ -15,6 +15,7 @@ use seize_core::editor::WIDTHS;
 use seize_core::inspect::Endian;
 use seize_core::magic::{self, Kind};
 use seize_core::search::{self, Direction, Needle, Query};
+use seize_core::structure::{Formats, Outline};
 use seize_core::viewport::Viewport;
 use seize_core::{Document, Editor, Pane, Refusal};
 
@@ -27,6 +28,8 @@ pub enum Prompt {
     SaveAs,
     /// Which style to copy in, by its key (`c`, `rust`, `base64`...).
     CopyAs,
+    /// Which format to read the fields by: an id or a `.ksy` file.
+    Format,
     /// Save, discard or keep the changes, before `then`.
     Unsaved(Then),
 }
@@ -36,6 +39,14 @@ pub enum Prompt {
 pub enum Then {
     Quit,
     Open,
+}
+
+/// What the column beside the grid shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Inspector,
+    /// The file's fields, by a Kaitai format.
+    Fields,
 }
 
 /// Whether the status line is news or a refusal.
@@ -63,6 +74,9 @@ pub struct App {
     pub outbox: Vec<String>,
     pub status: Option<(Tone, String)>,
     pub kind: Option<Kind>,
+    pub side: Side,
+    /// The file's fields; made the first time they are shown.
+    pub outline: Option<Outline>,
     quit: bool,
 }
 
@@ -82,8 +96,17 @@ impl App {
             outbox: Vec::new(),
             status: None,
             kind: None,
+            side: Side::Inspector,
+            outline: None,
             quit: false,
         }
+    }
+
+    /// Use `formats` for the fields rather than the built-in ones and the
+    /// user's own (for tests).
+    pub fn with_formats(mut self, formats: Formats) -> App {
+        self.outline = Some(Outline::new(formats));
+        self
     }
 
     /// The file at `path`, or an empty document saying why it is not.
@@ -128,6 +151,10 @@ impl App {
                 self.view.top = 0;
                 let head = self.editor.doc().buffer().slice(0..magic::HEAD as u64);
                 self.kind = magic::identify(&head);
+                if let Some(outline) = &mut self.outline {
+                    outline.reset();
+                }
+                self.fields();
                 self.say(format!("Opened {}", path.display()));
             }
             Err(e) => self.refuse(format!("Could not open {}: {e}", path.display())),
@@ -181,6 +208,40 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.key(key);
+        self.fields();
+    }
+
+    /// Read the fields again if the bytes changed, and pick the one at the
+    /// cursor; only while they are shown.
+    fn fields(&mut self) {
+        if self.side != Side::Fields {
+            return;
+        }
+        self.make_outline();
+        if let Some(outline) = &mut self.outline {
+            outline.refresh(self.editor.doc());
+            outline.follow(self.editor.cursor());
+        }
+    }
+
+    /// The fields, made with the built-in formats and the user's own the
+    /// first time; one of theirs that is refused is said on the status line.
+    fn make_outline(&mut self) {
+        if self.outline.is_none() {
+            let (formats, problems) = Formats::standard();
+            if let Some(first) = problems.first() {
+                let more = match problems.len() {
+                    1 => String::new(),
+                    n => format!(" (and {} more)", n - 1),
+                };
+                self.refuse(format!("Skipped a format: {first}{more}"));
+            }
+            self.outline = Some(Outline::new(formats));
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) {
         if let Some(prompt) = self.prompt {
             self.prompt_key(prompt, key);
             return;
@@ -194,6 +255,10 @@ impl App {
         }
         self.status = None;
         let page = self.view.fits.max(2) as i64 - 1;
+        if alt && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            self.next_field(key.code == KeyCode::Down, shift);
+            return;
+        }
         let e = &mut self.editor;
         match key.code {
             KeyCode::Left => e.move_by(-1, shift),
@@ -301,6 +366,23 @@ impl App {
                 Endian::Little => Endian::Big,
                 Endian::Big => Endian::Little,
             }),
+            KeyCode::Char('t') => {
+                self.side = match self.side {
+                    Side::Inspector => Side::Fields,
+                    Side::Fields => Side::Inspector,
+                };
+            }
+            KeyCode::Char('l') => self.select_field(),
+            KeyCode::Char('d') => {
+                self.side = Side::Fields;
+                let now = self
+                    .outline
+                    .as_ref()
+                    .and_then(|o| o.tree())
+                    .map(|t| t.format.clone())
+                    .unwrap_or_default();
+                self.open_prompt(Prompt::Format, &now);
+            }
             KeyCode::Char('w') => {
                 let i = WIDTHS.iter().position(|&w| w == e.width()).unwrap_or(0);
                 e.set_width(WIDTHS[(i + 1) % WIDTHS.len()]);
@@ -316,6 +398,72 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Move to where the next field starts (or the previous one).
+    fn next_field(&mut self, forward: bool, extend: bool) {
+        self.side = Side::Fields;
+        self.fields();
+        let at = self.editor.cursor();
+        let Some(outline) = &self.outline else { return };
+        match outline.next_field(at, forward) {
+            Some(to) => {
+                self.editor.move_to(to, extend);
+                self.reveal();
+            }
+            None if outline.tree().is_none() => {
+                let why = outline.why_none().unwrap_or("No fields").to_owned();
+                self.refuse(format!("{why}: ^D to name a format"));
+            }
+            None => self.refuse(if forward {
+                "No field after this one"
+            } else {
+                "No field before this one"
+            }),
+        }
+    }
+
+    /// Select the bytes of the field at the cursor; again, of the field
+    /// around it.
+    fn select_field(&mut self) {
+        self.side = Side::Fields;
+        self.fields();
+        let selection = self.editor.selection();
+        let Some(outline) = &mut self.outline else {
+            return;
+        };
+        let Some(tree) = outline.tree() else {
+            let why = outline.why_none().unwrap_or("No fields").to_owned();
+            self.refuse(format!("{why}: ^D to name a format"));
+            return;
+        };
+        let Some(mut index) = outline.picked() else {
+            self.refuse("No field here");
+            return;
+        };
+        // Already selected: the field around it.
+        while selection.as_ref() == Some(&tree.nodes[index].range)
+            || tree.nodes[index].range.is_empty()
+        {
+            match tree.nodes[index].parent {
+                Some(p) if p != 0 => index = p,
+                _ => break,
+            }
+        }
+        let node = &tree.nodes[index];
+        let (range, path) = (node.range.clone(), tree.path(index));
+        if range.is_empty() {
+            self.refuse(format!("{path} has no bytes"));
+            return;
+        }
+        outline.pick(index);
+        self.editor.select(range.clone());
+        self.say(format!(
+            "{path}: {} bytes at {:#x}",
+            range.end - range.start,
+            range.start
+        ));
+        self.reveal();
     }
 
     fn open_prompt(&mut self, prompt: Prompt, input: &str) {
@@ -493,6 +641,19 @@ impl App {
                     ));
                 }
             },
+            Prompt::Format => {
+                self.make_outline();
+                let Some(outline) = &mut self.outline else {
+                    return;
+                };
+                match outline.use_format(&input, self.editor.doc()) {
+                    Ok(id) => self.say(format!("Fields read as {id}")),
+                    Err(why) => self.refuse(why),
+                }
+                if let Some(outline) = &mut self.outline {
+                    outline.follow(self.editor.cursor());
+                }
+            }
             Prompt::Unsaved(_) => {}
         }
     }
@@ -512,6 +673,7 @@ impl App {
             Prompt::GoTo => "Go to (0x200, end-16, +4k) \u{203a} ".into(),
             Prompt::Open => "Open file \u{203a} ".into(),
             Prompt::SaveAs => "Save as \u{203a} ".into(),
+            Prompt::Format => "Format (an id or a .ksy; empty: from the file) \u{203a} ".into(),
             Prompt::CopyAs => {
                 let keys: Vec<_> = Style::ALL.iter().map(|s| s.key()).collect();
                 format!("Copy as ({}) \u{203a} ", keys.join(", "))
@@ -525,6 +687,15 @@ impl App {
                 }
             ),
         })
+    }
+
+    /// The bytes of the field picked, while the fields are shown.
+    pub fn field_span(&self) -> Option<std::ops::Range<u64>> {
+        if self.side != Side::Fields {
+            return None;
+        }
+        let outline = self.outline.as_ref()?;
+        outline.span(outline.picked()?)
     }
 
     /// The status line's left side: news, or where the cursor is.
