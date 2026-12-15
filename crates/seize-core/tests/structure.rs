@@ -434,3 +434,116 @@ fn detection_by_signature_then_extension() {
     assert_eq!(found(b"\0\0", None), None);
     assert_eq!(found(b"", Some("bmp")), None);
 }
+
+#[test]
+fn the_byte_order_is_worked_out_from_the_file() {
+    // As ELF does: a byte in the header says how the rest is ordered, and
+    // types inside take the order of the struct around them.
+    let ksy = r#"
+meta: {id: elfish}
+seq:
+  - {id: order, type: u1, enum: order}
+  - {id: header, type: header}
+types:
+  header:
+    meta:
+      endian:
+        switch-on: _root.order
+        cases:
+          'order::le': le
+          'order::be': be
+    seq:
+      - {id: machine, type: u2}
+      - {id: inner, type: inner}
+    types:
+      inner:
+        seq:
+          - {id: entry, type: u4}
+enums:
+  order: {1: le, 2: be}
+"#;
+    let t = tree(ksy, &[1, 0x3e, 0, 1, 0, 0, 0]);
+    no_problems(&t);
+    assert_eq!(at(&t, "header.machine").value, Value::Int(0x3e));
+    assert_eq!(at(&t, "header.machine").ty, "u2le");
+    assert_eq!(at(&t, "header.inner.entry").value, Value::Int(1));
+    let t = tree(ksy, &[2, 0, 0x3e, 0, 0, 0, 1]);
+    no_problems(&t);
+    assert_eq!(at(&t, "header.machine").value, Value::Int(0x3e));
+    assert_eq!(at(&t, "header.inner.entry").ty, "u4be");
+}
+
+#[test]
+fn instances_read_from_a_position_and_later_fields() {
+    let ksy = r#"
+meta: {id: t, endian: le}
+seq:
+  - {id: flags, type: flags}
+  - {id: ofs_name, type: u1}
+  - {id: mode, type: u1}
+types:
+  flags:
+    seq:
+      - {id: raw, type: u1}
+    instances:
+      fast:
+        value: _parent.mode == 2
+instances:
+  name:
+    pos: ofs_name
+    type: strz
+    encoding: ASCII
+  table:
+    pos: 6
+    type: entry(_index * 10)
+    repeat: expr
+    repeat-expr: 2
+"#;
+    // An entry with a param, read twice from position 6.
+    let ksy = format!("{ksy}\n") + "    \n";
+    let ksy = ksy.replace(
+        "types:\n  flags:",
+        "types:\n  entry:\n    params: [{id: base}]\n    seq: [{id: v, type: u1}]\n    instances: {total: {value: base + v}}\n  flags:",
+    );
+    let t = tree(&ksy, &[0, 3, 2, b'h', b'i', 0, 5, 7]);
+    no_problems(&t);
+    // An instance may use a field read after its struct, as in ZIP.
+    assert_eq!(at(&t, "flags.fast").value, Value::Bool(true));
+    assert_eq!(
+        at(&t, "name").value,
+        Value::Str {
+            text: "hi".into(),
+            whole: true
+        }
+    );
+    assert_eq!(at(&t, "name").range, 3..6);
+    assert_eq!(at(&t, "table[1].v").range, 7..8);
+    assert_eq!(at(&t, "table[0].total").value, Value::Int(5));
+    assert_eq!(at(&t, "table[1].total").value, Value::Int(17));
+}
+
+#[test]
+fn imported_types_come_from_their_own_format() {
+    let date = load(
+        "meta: {id: dos_date, endian: be}\nseq: [{id: day, type: u2}]\nenums: {kind: {1: one}}",
+    )
+    .unwrap();
+    let zipish = load(
+        "meta: {id: z, endian: le, imports: [/common/dos_date]}\nseq:\n  - {id: when, type: dos_date}\n  - {id: k, type: u1, enum: dos_date::kind}\n",
+    )
+    .unwrap();
+    let all = [date.clone(), zipish.clone()];
+    let (found, missing) = seize_core::structure::imports(&zipish, &all);
+    assert_eq!(found.len(), 1);
+    assert!(missing.is_empty());
+    let t = seize_core::structure::parse_with(
+        &zipish,
+        &found,
+        &Buffer::from_bytes(vec![0, 7, 1]),
+        Default::default(),
+    );
+    no_problems(&t);
+    // Big-endian, as its own format says, inside a little-endian one.
+    assert_eq!(at(&t, "when.day").value, Value::Int(7));
+    assert_eq!(shown(&t, "k"), "one (1)");
+}

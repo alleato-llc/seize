@@ -654,7 +654,7 @@ mod structure {
             fields: 1000,
             ..Limits::default()
         };
-        let t = parse_with(&spec, &Buffer::from_bytes(ten_mib), limits);
+        let t = parse_with(&spec, &[], &Buffer::from_bytes(ten_mib), limits);
         assert_eq!(t.nodes.len(), 1000);
         assert_eq!(t.stopped.as_deref(), Some("stopped after 1000 fields"));
         // The array still says how far it got.
@@ -676,7 +676,7 @@ mod structure {
             fields: 50,
             ..Limits::default()
         };
-        let t = parse_with(&spec, &Buffer::from_bytes(vec![1]), limits);
+        let t = parse_with(&spec, &[], &Buffer::from_bytes(vec![1]), limits);
         assert_eq!(t.stopped.as_deref(), Some("stopped after 50 fields"));
     }
 
@@ -705,7 +705,7 @@ mod structure {
             scan: 16,
             ..Limits::default()
         };
-        let t = parse_with(&spec, &Buffer::from_bytes(vec![b'a'; 100]), limits);
+        let t = parse_with(&spec, &[], &Buffer::from_bytes(vec![b'a'; 100]), limits);
         assert_eq!(problem(&t, "s"), "no terminator 0x00 in the first 16 bytes");
         let t = tree(&one("  - {id: s, type: strz, encoding: UTF-8}"), b"abc");
         assert_eq!(problem(&t, "s"), "no terminator 0x00 before the end");
@@ -781,10 +781,22 @@ mod structure {
                 "there is no enum 'nowhere'",
             ),
             (
-                "  - {id: a, type: {switch-on: 1, cases: {2: u1}}}",
+                "  - {id: a, type: 'blob(1, 2)'}\ntypes: {blob: {params: [{id: x}]}}",
                 vec![0],
                 "a",
-                "nothing says how long it is: no case of the switch matched, and it has no size",
+                "'blob' takes 1 params, but was given 2",
+            ),
+            (
+                "  - {id: a, type: blob(nope)}\ntypes: {blob: {params: [{id: x}]}}",
+                vec![0],
+                "a",
+                "param x: there is no field 'nope'",
+            ),
+            (
+                "  - {id: a, type: u1}\ninstances: {far: {pos: 5, type: u1}}",
+                vec![0],
+                "far",
+                "pos 5 is outside its stream of 1 bytes",
             ),
             (
                 "  - {id: a, type: u1, valid: {any-of: [1, 2]}}",
@@ -806,35 +818,38 @@ mod structure {
     }
 
     #[test]
+    fn a_switch_with_no_case_and_no_size_reads_nothing() {
+        let t = tree(
+            &one("  - {id: a, type: {switch-on: 1, cases: {2: u1}}}\n  - {id: b, type: u1}"),
+            &[7],
+        );
+        assert_eq!(t.problems().count(), 0);
+        assert_eq!(value(&t, "a"), Value::Missing);
+        assert_eq!(value(&t, "b"), Value::Int(7));
+    }
+
+    #[test]
     fn what_is_not_supported_yet_is_shown_raw_with_why() {
-        // A type with params, given a size: shown raw, and reading goes on.
-        let ksy =
-            "meta: {id: t}\nseq:\n  - {id: a, type: blob(2), size: 2}\n  - {id: b, type: u1}\n";
-        let t = tree(ksy, &[1, 2, 3]);
-        assert_eq!(problem(&t, "a"), "types with params are not supported yet");
-        assert_eq!(value(&t, "b"), Value::Int(3));
-        // A type from an import.
-        let ksy = "meta: {id: t, imports: [common]}\nseq:\n  - {id: a, type: vlq, size: 1}\n";
-        let t = tree(ksy, &[1]);
-        assert!(problem(&t, "a").contains("import"), "{}", problem(&t, "a"));
+        // A type from an import that is not there.
+        let ksy = "meta: {id: t, imports: [/common/vlq]}\nseq:\n  - {id: a, type: vlq, size: 1}\n  - {id: b, type: u1}\n";
+        let t = tree(ksy, &[1, 2]);
+        assert_eq!(
+            problem(&t, "a"),
+            "there is no type 'vlq' (it may be in an import not found: /common/vlq)"
+        );
+        assert_eq!(value(&t, "b"), Value::Int(2));
         // process: the bytes as they are.
         let t = tree(&one("  - {id: a, size: 2, process: zlib}"), &[1, 2]);
         assert_eq!(
             problem(&t, "a"),
             "not decoded: process 'zlib' is not supported yet"
         );
-        // pos instances.
-        let ksy = "meta: {id: t}\ninstances:\n  far: {pos: 10, type: u1}\n";
-        let t = tree(ksy, &[]);
-        assert!(problem(&t, "far").contains("not supported yet"));
-        // An endianness that switches, and none at all.
-        let t = tree(
-            "meta: {id: t, endian: {switch-on: 1, cases: {1: le}}}\nseq: [{id: a, type: u2}]",
-            &[0, 0],
-        );
-        assert!(problem(&t, "a").contains("switches"));
+        // No byte order at all, and one whose switch has no case.
         let t = tree("meta: {id: t}\nseq: [{id: a, type: u2}]", &[0, 0]);
         assert!(problem(&t, "a").contains("needs a byte order"));
+        let ksy = "meta: {id: t, endian: {switch-on: 3, cases: {1: le}}}\nseq: [{id: a, type: u2}]";
+        let t = tree(ksy, &[0, 0]);
+        assert_eq!(t.nodes[0].problem.as_deref(), Some("endian: no case for 3"));
         // An encoding seize does not know: shown as bytes.
         let t = tree(
             &one("  - {id: a, type: str, size: 2, encoding: EBCDIC}"),
@@ -845,5 +860,34 @@ mod structure {
             "the encoding EBCDIC is not supported yet; shown as bytes"
         );
         assert!(matches!(value(&t, "a"), Value::Bytes { len: 2, .. }));
+    }
+
+    #[test]
+    fn sizes_of_fields_and_of_types_still_being_read() {
+        let ksy = r#"
+meta: {id: t, endian: le}
+seq:
+  - {id: hdr, type: hdr}
+  - {id: rest, size: hdr.len - hdr._sizeof}
+types:
+  hdr:
+    seq:
+      - {id: len, type: u2}
+      - {id: flags, type: b4}
+      - {id: kind, type: b4}
+      - {id: pad, size: 2}
+      - {id: whole, type: u1, valid: {eq: _sizeof}}
+"#;
+        let t = tree(ksy, &[8, 0, 0, 0, 0, 6, 1, 2]);
+        let problems: Vec<_> = t.problems().map(|i| t.nodes[i].problem.clone()).collect();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            value(&t, "rest"),
+            Value::Bytes {
+                at: Some(6),
+                len: 2,
+                head: vec![1, 2]
+            }
+        );
     }
 }

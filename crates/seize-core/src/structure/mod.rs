@@ -6,19 +6,22 @@
 //! - [`parse`](mod@parse): a [`Spec`] walked over a [`Buffer`] into a [`Tree`],
 //!   within [`Limits`].
 //! - [`tree`]: the fields, and the field at an offset or on screen.
+//! - [`formats`]: the formats built in and your own, by id.
 //!
 //! seize interprets the `.ksy` itself rather than compiling it. What it
-//! does not handle yet (instances read from a position, params, imports,
-//! process, a byte order that switches) is reported on the field it
-//! affects, and the rest of the file is still read.
+//! does not handle yet (`process`, `sizeof<>`) is reported on the field
+//! it affects, and the rest of the file is still read.
 
+pub mod formats;
 pub mod kexpr;
 pub mod ksy;
 pub mod parse;
 pub mod tree;
 
+pub use formats::{Formats, Source};
 pub use ksy::{load, KsyError, Spec};
 pub use parse::{parse, parse_with, Limits};
+
 pub use tree::{Node, Tree, Value};
 
 use ksy::{Repeat, TypeRef, TypeSpec};
@@ -32,13 +35,15 @@ pub fn signature(spec: &Spec) -> Option<&[u8]> {
     let mut path: Vec<&TypeSpec> = vec![t];
     for _ in 0..8 {
         let first = t.seq.first()?;
-        if first.cond.is_some() || first.repeat != Repeat::No {
+        // A repeat until the end or until a condition has its first item
+        // first; one of a count might have none.
+        if first.cond.is_some() || matches!(first.repeat, Repeat::Expr(_)) {
             return None;
         }
         if let Some(contents) = &first.contents {
             return Some(contents);
         }
-        let TypeRef::User(name) = &first.ty else {
+        let TypeRef::User { name, .. } = &first.ty else {
             return None;
         };
         // The type as seen from here: this type's own, then outwards.
@@ -79,4 +84,32 @@ pub fn detect<'s>(specs: &'s [Spec], buffer: &Buffer, extension: Option<&str>) -
     specs
         .iter()
         .find(|s| signature(s).is_none() && s.extensions.contains(&extension))
+}
+
+/// The id an import names: the last part of its path
+/// (`/common/vlq_base128_le` is `vlq_base128_le`).
+pub fn import_id(import: &str) -> &str {
+    import.rsplit('/').next().unwrap_or(import)
+}
+
+/// The formats `spec` imports, and theirs in turn, found among `among` by
+/// id; and the imports not found.
+pub fn imports<'s>(spec: &Spec, among: &'s [Spec]) -> (Vec<&'s Spec>, Vec<String>) {
+    let mut found: Vec<&'s Spec> = Vec::new();
+    let mut missing = Vec::new();
+    let mut wanted: Vec<String> = spec.imports.clone();
+    while let Some(import) = wanted.pop() {
+        let id = import_id(&import);
+        if id == spec.id || found.iter().any(|s| s.id == id) || missing.contains(&import) {
+            continue;
+        }
+        match among.iter().find(|s| s.id == id) {
+            Some(s) => {
+                found.push(s);
+                wanted.extend(s.imports.iter().cloned());
+            }
+            None => missing.push(import),
+        }
+    }
+    (found, missing)
 }

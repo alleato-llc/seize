@@ -108,7 +108,29 @@ pub enum Command {
     },
     /// Edit a file in the terminal (a new one if none is given).
     Tui { file: Option<PathBuf> },
-    /// The file's size and kind.
+    /// A file's fields, read by a Kaitai Struct format (.ksy): the one its
+    /// first bytes fit, or the one named. Exits 1 if no format fits.
+    Parse {
+        file: PathBuf,
+        /// A format's id (`seize formats` lists them) or a .ksy file.
+        #[arg(short, long)]
+        format: Option<String>,
+        /// Only this field and what is in it: `header`, `chunks[2].len`.
+        #[arg(long)]
+        field: Option<String>,
+        /// Show fields at most this many levels in.
+        #[arg(short, long)]
+        depth: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The formats `seize parse` knows: those built in, and your own .ksy
+    /// files in $SEIZE_FORMATS (else ~/.config/seize/formats).
+    Formats {
+        #[arg(long)]
+        json: bool,
+    },
+    /// The file's size, kind and format.
     Info {
         file: PathBuf,
         #[arg(long)]

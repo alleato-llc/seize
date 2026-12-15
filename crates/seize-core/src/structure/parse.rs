@@ -13,7 +13,7 @@
 //! are kept as a range and a few bytes to show, never copied whole.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 use super::kexpr::{Binary, Expr, Unary};
@@ -90,35 +90,61 @@ enum Val {
     Io(Io),
 }
 
+/// A type: which format it is in (0 is the one being read, then its
+/// imports), and its path of names from that format's root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TyPath {
+    spec: usize,
+    path: Vec<String>,
+}
+
+/// What is known of a struct as it is read and after.
+#[derive(Clone, Debug)]
+struct Frame {
+    ty: TyPath,
+    /// The stream it is read from.
+    io: Io,
+    /// Its byte order, once worked out.
+    endian: Option<Endian>,
+    /// Its params' values, by id.
+    params: Vec<(String, Val)>,
+    /// Its seq has been read (or reading it stopped).
+    done: bool,
+}
+
 /// Where an expression is evaluated: in which struct (and its type), at
 /// which place in its stream, at which item of a repeat.
 #[derive(Clone)]
 struct Scope {
     node: usize,
-    ty: Vec<String>,
+    ty: TyPath,
     io: Io,
     index: Option<i128>,
     it: Option<Val>,
 }
 
-/// What a switch with no matching case and no default reads: raw bytes.
+/// What a switch with no matching case reads, given a size: raw bytes.
 static RAW: TypeRef = TypeRef::Bytes;
 
-/// Parse `buffer` as `spec`, within the default [`Limits`].
+/// Parse `buffer` as `spec`, with no imports, within the default
+/// [`Limits`].
 pub fn parse(spec: &Spec, buffer: &Buffer) -> Tree {
-    parse_with(spec, buffer, Limits::default())
+    parse_with(spec, &[], buffer, Limits::default())
 }
 
-/// Parse `buffer` as `spec`, within `limits`.
-pub fn parse_with(spec: &Spec, buffer: &Buffer, limits: Limits) -> Tree {
+/// Parse `buffer` as `spec`, with the formats it imports, within `limits`.
+pub fn parse_with(spec: &Spec, imports: &[&Spec], buffer: &Buffer, limits: Limits) -> Tree {
+    let mut specs = vec![spec];
+    specs.extend_from_slice(imports);
     let mut parser = Parser {
-        spec,
+        specs,
         buffer,
         limits,
         nodes: Vec::new(),
         info: Vec::new(),
         cache: HashMap::new(),
         busy: HashSet::new(),
+        pending: VecDeque::new(),
         stopped: None,
     };
     let mut io = Io {
@@ -140,22 +166,32 @@ pub fn parse_with(spec: &Spec, buffer: &Buffer, limits: Limits) -> Tree {
         depth: 0,
     };
     if let Ok(root) = parser.push(root) {
-        let _ = parser.fill(root, Vec::new(), &mut io);
+        let ty = TyPath {
+            spec: 0,
+            path: Vec::new(),
+        };
+        let _ = parser.fill(root, ty, &mut io, Vec::new());
+        parser.instances();
     }
     Tree::new(spec.id.clone(), parser.nodes, parser.stopped)
 }
 
 struct Parser<'a> {
-    spec: &'a Spec,
+    /// The format being read, then the formats it imports.
+    specs: Vec<&'a Spec>,
     buffer: &'a Buffer,
     limits: Limits,
     nodes: Vec<Node>,
-    /// For each struct: its type's path and the stream it is read from.
-    info: Vec<Option<(Vec<String>, Io)>>,
-    /// Value instances worked out so far, by struct and name.
+    /// For each struct, its [`Frame`].
+    info: Vec<Option<Frame>>,
+    /// Instances worked out so far, by struct and name.
     cache: HashMap<(usize, String), Result<Option<Val>, String>>,
-    /// Value instances being worked out: a second visit is a loop.
+    /// Instances being worked out: a second visit is a loop.
     busy: HashSet<(usize, String)>,
+    /// Structs whose instances are still to be shown. Kaitai reads
+    /// instances only when asked, so they may use fields read after the
+    /// struct; they are shown once everything else is read.
+    pending: VecDeque<usize>,
     stopped: Option<String>,
 }
 
@@ -202,7 +238,7 @@ fn type_text(t: &TypeRef) -> String {
         }
         TypeRef::Str => "str".into(),
         TypeRef::Strz => "strz".into(),
-        TypeRef::User(name) | TypeRef::Params(name) => name.clone(),
+        TypeRef::User { name, .. } => name.clone(),
         TypeRef::Switch { .. } => "switch".into(),
     }
 }
@@ -246,9 +282,17 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn type_at(&self, path: &[String]) -> &'a TypeSpec {
-        let mut t = &self.spec.root;
-        for name in path {
+    fn child(&self, index: usize, name: &str) -> Option<usize> {
+        self.nodes[index]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| self.nodes[c].name == name)
+    }
+
+    fn type_at(&self, ty: &TyPath) -> &'a TypeSpec {
+        let mut t = &self.specs[ty.spec].root;
+        for name in &ty.path {
             if let Some(inner) = t.get_type(name) {
                 t = inner;
             }
@@ -256,55 +300,104 @@ impl<'a> Parser<'a> {
         t
     }
 
-    /// The path of the type `name` as seen from the type at `from`: its own
-    /// types first, then each enclosing type's.
-    fn resolve_type(&self, from: &[String], name: &str) -> Option<Vec<String>> {
+    /// The format a type name starts with, if it names one: its own id, or
+    /// an import's.
+    fn spec_named(&self, name: &str) -> Option<usize> {
+        self.specs.iter().position(|s| s.id == name)
+    }
+
+    /// The type `name` as seen from the type `from`: its own types first,
+    /// then each enclosing type's, then a format by id.
+    fn resolve_type(&self, from: &TyPath, name: &str) -> Option<TyPath> {
         let parts: Vec<&str> = name.split("::").collect();
-        (0..=from.len()).rev().find_map(|k| {
-            let mut t = self.type_at(&from[..k]);
+        let lexical = (0..=from.path.len()).rev().find_map(|k| {
+            let base = TyPath {
+                spec: from.spec,
+                path: from.path[..k].to_vec(),
+            };
+            let mut t = self.type_at(&base);
             for part in &parts {
                 t = t.get_type(part)?;
             }
-            let mut path = from[..k].to_vec();
+            let mut path = base.path;
             path.extend(parts.iter().map(|p| p.to_string()));
-            Some(path)
+            Some(TyPath {
+                spec: from.spec,
+                path,
+            })
+        });
+        lexical.or_else(|| {
+            let spec = self.spec_named(parts[0])?;
+            let mut t = &self.specs[spec].root;
+            for part in &parts[1..] {
+                t = t.get_type(part)?;
+            }
+            Some(TyPath {
+                spec,
+                path: parts[1..].iter().map(|p| p.to_string()).collect(),
+            })
         })
     }
 
-    fn resolve_enum(&self, from: &[String], name: &str) -> Option<&'a EnumSpec> {
+    fn resolve_enum(&self, from: &TyPath, name: &str) -> Option<&'a EnumSpec> {
         let mut parts: Vec<&str> = name.split("::").collect();
         let last = parts.pop()?;
-        (0..=from.len()).rev().find_map(|k| {
-            let mut t = self.type_at(&from[..k]);
+        let lexical = (0..=from.path.len()).rev().find_map(|k| {
+            let base = TyPath {
+                spec: from.spec,
+                path: from.path[..k].to_vec(),
+            };
+            let mut t = self.type_at(&base);
             for part in &parts {
+                t = t.get_type(part)?;
+            }
+            t.get_enum(last)
+        });
+        lexical.or_else(|| {
+            let spec = self.spec_named(parts.first()?)?;
+            let mut t = &self.specs[spec].root;
+            for part in &parts[1..] {
                 t = t.get_type(part)?;
             }
             t.get_enum(last)
         })
     }
 
-    /// The `meta` in force in a type: its own, else the nearest enclosing
-    /// type's.
-    fn meta(&self, path: &[String]) -> (Option<&'a EndianSpec>, Option<Endian>, Option<&'a str>) {
-        let mut t = &self.spec.root;
-        let mut endian = t.meta.endian.as_ref();
+    /// The bit order and encoding in force in a type: its own, else the
+    /// nearest enclosing type's.
+    fn meta(&self, ty: &TyPath) -> (Option<Endian>, Option<&'a str>) {
+        let mut t = &self.specs[ty.spec].root;
         let mut bits = t.meta.bit_endian;
         let mut encoding = t.meta.encoding.as_deref();
-        for name in path {
+        for name in &ty.path {
             let Some(inner) = t.get_type(name) else { break };
             t = inner;
-            endian = t.meta.endian.as_ref().or(endian);
             bits = t.meta.bit_endian.or(bits);
             encoding = t.meta.encoding.as_deref().or(encoding);
         }
-        (endian, bits, encoding)
+        (bits, encoding)
+    }
+
+    /// The byte order a type declares, its own or an enclosing type's, and
+    /// whether it is its own.
+    fn declared_endian(&self, ty: &TyPath) -> Option<(&'a EndianSpec, bool)> {
+        (0..=ty.path.len()).rev().find_map(|k| {
+            let t = self.type_at(&TyPath {
+                spec: ty.spec,
+                path: ty.path[..k].to_vec(),
+            });
+            t.meta.endian.as_ref().map(|e| (e, k == ty.path.len()))
+        })
     }
 
     fn scope_of(&self, node: usize) -> Scope {
         let (ty, mut io) = match &self.info[node] {
-            Some((ty, io)) => (ty.clone(), *io),
+            Some(frame) => (frame.ty.clone(), frame.io),
             None => (
-                Vec::new(),
+                TyPath {
+                    spec: 0,
+                    path: Vec::new(),
+                },
                 Io {
                     start: 0,
                     end: 0,
@@ -323,125 +416,267 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Read the type at `ty` into the struct `index`, from `io`.
-    fn fill(&mut self, index: usize, ty: Vec<String>, io: &mut Io) -> Result<(), Stop> {
-        let spec = self.type_at(&ty);
-        self.info[index] = Some((ty.clone(), *io));
-        let start = io.pos;
-        self.nodes[index].range = start..start;
-        if self.nodes[index].depth > self.limits.depth {
-            let depth = self.limits.depth;
-            self.nodes[index].problem = Some(format!("nested more than {depth} deep"));
-            return Err(Stop::Failed);
-        }
-        if spec.params {
-            self.nodes[index].problem =
-                Some("this type takes params, which are not supported yet".into());
-            return Err(Stop::Failed);
-        }
-        let mut outcome = Ok(());
-        for attr in &spec.seq {
-            if let Err(stop) = self.read_attr(attr, index, &ty, io) {
-                outcome = Err(stop);
-                break;
-            }
-        }
-        self.nodes[index].range = start..io.pos.max(start);
-        outcome?;
-        for instance in &spec.instances {
-            self.show_instance(index, &instance.id, instance.doc.clone(), &instance.kind)?;
-        }
-        Ok(())
-    }
-
-    fn show_instance(
+    /// Read the type `ty` into the struct `index`, from `io`.
+    fn fill(
         &mut self,
         index: usize,
-        name: &str,
-        doc: Option<String>,
-        kind: &InstanceKind,
+        ty: TyPath,
+        io: &mut Io,
+        params: Vec<(String, Val)>,
     ) -> Result<(), Stop> {
-        let at = self.nodes[index].range.end;
-        let mut node = self.blank(name.to_owned(), "value".into(), at, index, doc);
-        match kind {
-            InstanceKind::Value { .. } => match self.instance_value(index, name) {
-                Ok(None) => return Ok(()),
-                Ok(Some(v)) => node.value = to_value(&v),
-                Err(e) => node.problem = Some(e),
-            },
-            InstanceKind::Parse => {
-                node.ty = "instance".into();
-                node.problem = Some(
-                    "not read: instances read from a position (pos) are not supported yet".into(),
-                );
-            }
+        let spec = self.type_at(&ty);
+        let parent_endian = self
+            .parent_struct(index)
+            .and_then(|p| self.info[p].as_ref())
+            .and_then(|f| f.endian);
+        let given = params.len();
+        self.info[index] = Some(Frame {
+            ty: ty.clone(),
+            io: *io,
+            endian: None,
+            params,
+            done: false,
+        });
+        let start = io.pos;
+        self.nodes[index].range = start..start;
+        let outcome = self.fill_seq(index, spec, &ty, io, given, parent_endian);
+        self.nodes[index].range = start..io.pos.max(start);
+        if let Some(frame) = &mut self.info[index] {
+            frame.done = true;
         }
-        self.push(node)?;
+        outcome?;
+        if !spec.instances.is_empty() {
+            self.pending.push_back(index);
+        }
         Ok(())
     }
 
-    /// A value instance of the struct `index`: `None` when its `if` is
-    /// false.
+    fn fill_seq(
+        &mut self,
+        index: usize,
+        spec: &'a TypeSpec,
+        ty: &TyPath,
+        io: &mut Io,
+        given: usize,
+        parent_endian: Option<Endian>,
+    ) -> Result<(), Stop> {
+        let problem = |p: &mut Self, why: String| {
+            p.nodes[index].problem = Some(why);
+            Err(Stop::Failed)
+        };
+        if self.nodes[index].depth > self.limits.depth {
+            let depth = self.limits.depth;
+            return problem(self, format!("nested more than {depth} deep"));
+        }
+        if spec.params.len() != given {
+            let want = spec.params.len();
+            return problem(self, format!("takes {want} params, but was given {given}"));
+        }
+        let endian = match self.declared_endian(ty) {
+            Some((EndianSpec::Fixed(e), _)) => Some(*e),
+            Some((EndianSpec::Switch { on, cases }, true)) => {
+                let scope = self.scope_of(index);
+                match self.endian_switch(on, cases, &scope) {
+                    Ok(e) => Some(e),
+                    Err(e) => return problem(self, format!("endian: {e}")),
+                }
+            }
+            // Worked out for an enclosing type: as the struct around this
+            // one found it.
+            Some((EndianSpec::Switch { .. }, false)) => parent_endian,
+            None => None,
+        };
+        if let Some(frame) = &mut self.info[index] {
+            frame.endian = endian;
+        }
+        for attr in &spec.seq {
+            self.read_attr(attr, index, ty, io)?;
+        }
+        Ok(())
+    }
+
+    fn endian_switch(
+        &mut self,
+        on: &Expr,
+        cases: &[(Case, Endian)],
+        scope: &Scope,
+    ) -> Result<Endian, String> {
+        let value = self.eval(on, scope)?;
+        let mut default = None;
+        for (case, endian) in cases {
+            match case {
+                Case::Default => default = Some(*endian),
+                Case::Value(e) => {
+                    if equal(&value, &self.eval(e, scope)?) {
+                        return Ok(*endian);
+                    }
+                }
+            }
+        }
+        default.ok_or_else(|| format!("no case for {}", val_text(&value)))
+    }
+
+    /// Show the instances of the structs read, including those of structs
+    /// read by instances.
+    fn instances(&mut self) {
+        while let Some(index) = self.pending.pop_front() {
+            if self.show_instances(index).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn show_instances(&mut self, index: usize) -> Result<(), Stop> {
+        let Some(frame) = &self.info[index] else {
+            return Ok(());
+        };
+        let spec = self.type_at(&frame.ty.clone());
+        for instance in &spec.instances {
+            if self.stopped.is_some() {
+                return Err(Stop::Capped);
+            }
+            if self.child(index, &instance.id).is_some() {
+                continue;
+            }
+            let result = self.instance_value(index, &instance.id);
+            // An instance read from the file makes its own field.
+            if self.child(index, &instance.id).is_some() {
+                continue;
+            }
+            let at = self.nodes[index].range.end;
+            let ty = match &instance.kind {
+                InstanceKind::Value { .. } => "value".into(),
+                InstanceKind::Parse { attr, .. } => type_text(&attr.ty),
+            };
+            let mut node = self.blank(instance.id.clone(), ty, at, index, instance.doc.clone());
+            match result {
+                Ok(None) => continue,
+                Ok(Some(v)) => node.value = to_value(&v),
+                Err(e) => node.problem = Some(e),
+            }
+            self.push(node)?;
+        }
+        Ok(())
+    }
+
+    /// An instance of the struct `index`: `None` when its `if` is false.
     fn instance_value(&mut self, index: usize, name: &str) -> Result<Option<Val>, String> {
         let key = (index, name.to_owned());
         if let Some(found) = self.cache.get(&key) {
             return found.clone();
         }
-        let ty = match &self.info[index] {
-            Some((ty, _)) => ty.clone(),
-            None => return Err(format!("there is no field '{name}'")),
-        };
-        let spec = self.type_at(&ty);
-        let Some(instance) = spec.instances.iter().find(|i| i.id == name) else {
+        let Some(frame) = self.info[index].clone() else {
             return Err(format!("there is no field '{name}'"));
         };
-        let InstanceKind::Value {
-            value,
-            enum_ref,
-            cond,
-        } = &instance.kind
-        else {
-            return Err(format!(
-                "'{name}' is read from a position (pos), which is not supported yet"
-            ));
+        let spec = self.type_at(&frame.ty);
+        let Some(instance) = spec.instances.iter().find(|i| i.id == name) else {
+            return Err(format!("there is no field '{name}'"));
         };
         if !self.busy.insert(key.clone()) {
             return Err(format!("'{name}' depends on itself"));
         }
         let scope = self.scope_of(index);
-        let present = match cond {
-            Some(c) => self.eval_bool(c, &scope).map_err(|e| format!("if: {e}")),
-            None => Ok(true),
+        let result = match &instance.kind {
+            InstanceKind::Value {
+                value,
+                enum_ref,
+                cond,
+            } => {
+                let present = match cond {
+                    Some(c) => self.eval_bool(c, &scope).map_err(|e| format!("if: {e}")),
+                    None => Ok(true),
+                };
+                let result = match present {
+                    Ok(true) => self.eval(value, &scope).map(Some),
+                    Ok(false) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                match (result, enum_ref) {
+                    (Ok(Some(Val::Int(n))), Some(e)) => match self.resolve_enum(&frame.ty, e) {
+                        Some(spec) => Ok(Some(Val::Enum(
+                            n,
+                            spec.values.get(&n).map(|v| v.id.clone()),
+                        ))),
+                        None => Err(format!("there is no enum '{e}'")),
+                    },
+                    (result, _) => result,
+                }
+            }
+            InstanceKind::Parse { attr, pos, io } => {
+                self.read_instance(index, &frame, attr, pos.as_ref(), io.as_ref(), &scope)
+            }
         };
-        let mut result = match present {
-            Ok(true) => self.eval(value, &scope).map(Some),
-            Ok(false) => Ok(None),
-            Err(e) => Err(e),
-        };
-        if let (Ok(Some(Val::Int(n))), Some(e)) = (&result, enum_ref) {
-            result = match self.resolve_enum(&ty, e) {
-                Some(spec) => Ok(Some(Val::Enum(
-                    *n,
-                    spec.values.get(n).map(|v| v.id.clone()),
-                ))),
-                None => Err(format!("there is no enum '{e}'")),
-            };
-        }
         self.busy.remove(&key);
         self.cache.insert(key, result.clone());
         result
+    }
+
+    /// Read an instance from the file, as a field of the struct `index`.
+    fn read_instance(
+        &mut self,
+        index: usize,
+        frame: &Frame,
+        attr: &'a Attr,
+        pos: Option<&Expr>,
+        io: Option<&Expr>,
+        scope: &Scope,
+    ) -> Result<Option<Val>, String> {
+        if let Some(cond) = &attr.cond {
+            if !self
+                .eval_bool(cond, scope)
+                .map_err(|e| format!("if: {e}"))?
+            {
+                return Ok(None);
+            }
+        }
+        let mut stream = match io {
+            Some(e) => match self.eval(e, scope).map_err(|e| format!("io: {e}"))? {
+                Val::Io(io) => io,
+                other => return Err(format!("io: needs a stream, not {}", kind(&other))),
+            },
+            None => frame.io,
+        };
+        match pos {
+            Some(e) => {
+                let p = self
+                    .eval(e, scope)
+                    .and_then(|v| int(&v))
+                    .map_err(|e| format!("pos: {e}"))?;
+                let size = stream.end - stream.start;
+                let p = u64::try_from(p)
+                    .ok()
+                    .filter(|&p| p <= size)
+                    .ok_or_else(|| format!("pos {p} is outside its stream of {size} bytes"))?;
+                stream.pos = stream.start + p;
+            }
+            None if io.is_none() => stream.pos = self.nodes[index].range.end,
+            None => {}
+        }
+        stream.bits = None;
+        let before = self.nodes[index].children.len();
+        let outcome = self.read_attr(attr, index, &frame.ty, &mut stream);
+        let made = self.nodes[index].children[before..]
+            .iter()
+            .copied()
+            .find(|&c| self.nodes[c].name == attr.id);
+        match (outcome, made) {
+            (Err(Stop::Capped), _) => Err("not read: the field limit was reached".into()),
+            (Err(Stop::Failed), _) => Err(format!("'{}' could not be read", attr.id)),
+            (Ok(()), None) => Ok(None),
+            (Ok(()), Some(c)) => self.node_val(c).map(Some),
+        }
     }
 
     fn read_attr(
         &mut self,
         attr: &'a Attr,
         sidx: usize,
-        ty: &[String],
+        ty: &TyPath,
         io: &mut Io,
     ) -> Result<(), Stop> {
         let mut scope = Scope {
             node: sidx,
-            ty: ty.to_vec(),
+            ty: ty.clone(),
             io: *io,
             index: None,
             it: None,
@@ -464,7 +699,7 @@ impl<'a> Parser<'a> {
         }
         if attr.repeat == Repeat::No {
             return self
-                .read_one(attr, attr.id.clone(), sidx, sidx, ty, io, None)
+                .read_one(attr, attr.id.clone(), sidx, &scope, io)
                 .map(|_| ());
         }
         let mut array = self.blank(
@@ -477,7 +712,7 @@ impl<'a> Parser<'a> {
         array.value = Value::Array(0);
         let array = self.push(array)?;
         let start = io.pos;
-        let outcome = self.repeat(attr, array, sidx, ty, io, &mut scope);
+        let outcome = self.repeat(attr, array, io, &mut scope);
         let count = self.nodes[array].children.len();
         self.nodes[array].range = start..io.pos.max(start);
         self.nodes[array].value = Value::Array(count);
@@ -488,8 +723,6 @@ impl<'a> Parser<'a> {
         &mut self,
         attr: &'a Attr,
         array: usize,
-        sidx: usize,
-        ty: &[String],
         io: &mut Io,
         scope: &mut Scope,
     ) -> Result<(), Stop> {
@@ -507,7 +740,9 @@ impl<'a> Parser<'a> {
                     Err(e) => return self.stop_array(array, format!("repeat-expr: {e}")),
                 };
                 for i in 0..count {
-                    self.read_one(attr, format!("[{i}]"), array, sidx, ty, io, Some(i))?;
+                    scope.index = Some(i);
+                    scope.io = *io;
+                    self.read_one(attr, format!("[{i}]"), array, scope, io)?;
                 }
                 Ok(())
             }
@@ -515,7 +750,9 @@ impl<'a> Parser<'a> {
                 let mut i = 0;
                 while io.pos < io.end {
                     let before = (io.pos, io.bits);
-                    self.read_one(attr, format!("[{i}]"), array, sidx, ty, io, Some(i))?;
+                    scope.index = Some(i);
+                    scope.io = *io;
+                    self.read_one(attr, format!("[{i}]"), array, scope, io)?;
                     if (io.pos, io.bits) == before {
                         return self.stop_array(
                             array,
@@ -529,14 +766,15 @@ impl<'a> Parser<'a> {
             Repeat::Until(e) => {
                 let mut i = 0;
                 loop {
-                    let item =
-                        self.read_one(attr, format!("[{i}]"), array, sidx, ty, io, Some(i))?;
+                    scope.index = Some(i);
+                    scope.io = *io;
+                    scope.it = None;
+                    let item = self.read_one(attr, format!("[{i}]"), array, scope, io)?;
                     let it = match self.node_val(item) {
                         Ok(v) => v,
                         Err(e) => return self.stop_array(array, format!("repeat-until: {e}")),
                     };
                     scope.io = *io;
-                    scope.index = Some(i);
                     scope.it = Some(it);
                     match self.eval_bool(e, scope) {
                         Ok(true) => return Ok(()),
@@ -563,36 +801,30 @@ impl<'a> Parser<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Read one field (or one item of a repeat) as `name` under `parent`;
+    /// `scope` is the struct it belongs to.
     fn read_one(
         &mut self,
         attr: &'a Attr,
         name: String,
         parent: usize,
-        sidx: usize,
-        ty: &[String],
+        scope: &Scope,
         io: &mut Io,
-        index: Option<i128>,
     ) -> Result<usize, Stop> {
-        let scope = Scope {
-            node: sidx,
-            ty: ty.to_vec(),
-            io: *io,
-            index,
-            it: None,
-        };
-        let node = self.blank(name, type_text(&attr.ty), io.pos, parent, attr.doc.clone());
+        let mut node = self.blank(name, type_text(&attr.ty), io.pos, parent, attr.doc.clone());
         let tref: &'a TypeRef = match &attr.ty {
-            TypeRef::Switch { on, cases } => match self.switch(on, cases, &scope) {
-                Ok(t) => t,
+            TypeRef::Switch { on, cases } => match self.switch(on, cases, scope) {
+                Ok(Some(t)) => t,
+                Ok(None) if attr.size.is_some() || attr.size_eos => &RAW,
+                // No case and no size: nothing is read, as in Kaitai.
+                Ok(None) => return self.push(node),
                 Err(e) => return self.fail(node, format!("switch-on: {e}")),
             },
             t => t,
         };
-        let mut node = node;
         node.ty = type_text(tref);
         let size = match (&attr.size, attr.size_eos, &attr.contents) {
-            (Some(e), _, _) => match self.eval(e, &scope).and_then(|v| int(&v)) {
+            (Some(e), _, _) => match self.eval(e, scope).and_then(|v| int(&v)) {
                 Ok(n) => match u64::try_from(n) {
                     Ok(n) => Some(n),
                     Err(_) => {
@@ -610,34 +842,37 @@ impl<'a> Parser<'a> {
                 signed,
                 width,
                 endian,
-            } => self.read_int(node, attr, ty, io, *signed, *width, *endian)?,
-            TypeRef::Float { width, endian } => self.read_float(node, ty, io, *width, *endian)?,
+            } => self.read_int(node, attr, scope, io, *signed, *width, *endian)?,
+            TypeRef::Float { width, endian } => {
+                self.read_float(node, scope, io, *width, *endian)?
+            }
             TypeRef::Bits { width, endian } => {
-                self.read_bits(node, attr, ty, io, *width, *endian)?
+                self.read_bits(node, attr, scope, io, *width, *endian)?
             }
             TypeRef::Bytes | TypeRef::Str | TypeRef::Strz => {
-                self.read_bytes(node, attr, tref, size, ty, io)?
+                self.read_bytes(node, attr, tref, size, scope, io)?
             }
-            TypeRef::User(name) => self.read_user(node, attr, name, size, ty, io)?,
-            TypeRef::Params(_) | TypeRef::Switch { .. } => self.read_opaque(
-                node,
-                size,
-                io,
-                "types with params are not supported yet".into(),
-            )?,
+            TypeRef::User { name, args } => {
+                self.read_user(node, attr, name, args, size, scope, io)?
+            }
+            TypeRef::Switch { .. } => {
+                self.read_opaque(node, size, io, "a switch inside a switch".into())?
+            }
         };
         if let Some(valid) = &attr.valid {
-            self.check_valid(index, valid, &scope)?;
+            self.check_valid(index, valid, scope)?;
         }
         Ok(index)
     }
 
+    /// The case `on` picks, or `None` when none does and there is no
+    /// default.
     fn switch(
         &mut self,
         on: &Expr,
         cases: &'a [(Case, TypeRef)],
         scope: &Scope,
-    ) -> Result<&'a TypeRef, String> {
+    ) -> Result<Option<&'a TypeRef>, String> {
         let value = self.eval(on, scope)?;
         let mut default = None;
         for (case, target) in cases {
@@ -645,12 +880,12 @@ impl<'a> Parser<'a> {
                 Case::Default => default = Some(target),
                 Case::Value(e) => {
                     if equal(&value, &self.eval(e, scope)?) {
-                        return Ok(target);
+                        return Ok(Some(target));
                     }
                 }
             }
         }
-        Ok(default.unwrap_or(&RAW))
+        Ok(default)
     }
 
     /// Bytes not read as their type: kept raw, with `why`, when their size
@@ -681,13 +916,15 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_user(
         &mut self,
         mut node: Node,
         attr: &Attr,
         name: &str,
+        args: &[Expr],
         size: Option<u64>,
-        ty: &[String],
+        scope: &Scope,
         io: &mut Io,
     ) -> Result<usize, Stop> {
         if let Some(p) = &attr.process {
@@ -698,13 +935,33 @@ impl<'a> Parser<'a> {
                 format!("not decoded: process '{p}' is not supported yet"),
             );
         }
-        let Some(path) = self.resolve_type(ty, name) else {
+        let Some(path) = self.resolve_type(&scope.ty, name) else {
+            let imports = &self.specs[scope.ty.spec].imports;
             let mut why = format!("there is no type '{name}'");
-            if !self.spec.imports.is_empty() {
-                why.push_str(" (it may be in an import, which is not followed yet)");
+            if !imports.is_empty() {
+                why.push_str(&format!(
+                    " (it may be in an import not found: {})",
+                    imports.join(", ")
+                ));
             }
             return self.read_opaque(node, size, io, why);
         };
+        let target = self.type_at(&path);
+        if args.len() != target.params.len() {
+            let why = format!(
+                "'{name}' takes {} params, but was given {}",
+                target.params.len(),
+                args.len()
+            );
+            return self.read_opaque(node, size, io, why);
+        }
+        let mut params = Vec::new();
+        for (id, arg) in target.params.iter().zip(args) {
+            match self.eval(arg, scope) {
+                Ok(v) => params.push((id.clone(), v)),
+                Err(e) => return self.fail(node, format!("param {id}: {e}")),
+            }
+        }
         node.value = Value::Struct;
         io.bits = None;
         match size {
@@ -722,7 +979,7 @@ impl<'a> Parser<'a> {
                     bits: None,
                 };
                 io.pos += n;
-                let outcome = self.fill(index, path, &mut window);
+                let outcome = self.fill(index, path, &mut window, params);
                 self.nodes[index].range = window.start..window.end;
                 match outcome {
                     Err(Stop::Capped) => Err(Stop::Capped),
@@ -731,18 +988,18 @@ impl<'a> Parser<'a> {
             }
             None => {
                 let index = self.push(node)?;
-                self.fill(index, path, io)?;
+                self.fill(index, path, io, params)?;
                 Ok(index)
             }
         }
     }
 
-    /// The byte order of a `width`-byte number.
+    /// The byte order of a `width`-byte number in the struct `sidx`.
     fn byte_order(
         &self,
         width: u8,
         explicit: Option<Endian>,
-        ty: &[String],
+        scope: &Scope,
     ) -> Result<Endian, String> {
         if width == 1 {
             return Ok(Endian::Little);
@@ -750,9 +1007,11 @@ impl<'a> Parser<'a> {
         if let Some(e) = explicit {
             return Ok(e);
         }
-        match self.meta(ty).0 {
-            Some(EndianSpec::Fixed(e)) => Ok(*e),
-            Some(EndianSpec::Switch) => Err("the byte order switches (endian: switch-on), which is not supported yet".into()),
+        if let Some(e) = self.info[scope.node].as_ref().and_then(|f| f.endian) {
+            return Ok(e);
+        }
+        match self.declared_endian(&scope.ty) {
+            Some(_) => Err("the byte order could not be worked out".into()),
             None => Err("a number of more than one byte needs a byte order: write le or be after it, or set meta endian".into()),
         }
     }
@@ -771,7 +1030,7 @@ impl<'a> Parser<'a> {
         Some(bytes)
     }
 
-    fn enumed(&self, value: i128, attr: &Attr, ty: &[String], node: &mut Node) -> Value {
+    fn enumed(&self, value: i128, attr: &Attr, ty: &TyPath, node: &mut Node) -> Value {
         let Some(name) = &attr.enum_ref else {
             return Value::Int(value);
         };
@@ -792,13 +1051,13 @@ impl<'a> Parser<'a> {
         &mut self,
         mut node: Node,
         attr: &Attr,
-        ty: &[String],
+        scope: &Scope,
         io: &mut Io,
         signed: bool,
         width: u8,
         endian: Option<Endian>,
     ) -> Result<usize, Stop> {
-        let order = match self.byte_order(width, endian, ty) {
+        let order = match self.byte_order(width, endian, scope) {
             Ok(e) => e,
             Err(why) => return self.fail(node, why),
         };
@@ -814,19 +1073,19 @@ impl<'a> Parser<'a> {
         } else {
             raw as i128
         };
-        node.value = self.enumed(value, attr, ty, &mut node);
+        node.value = self.enumed(value, attr, &scope.ty, &mut node);
         self.push(node)
     }
 
     fn read_float(
         &mut self,
         mut node: Node,
-        ty: &[String],
+        scope: &Scope,
         io: &mut Io,
         width: u8,
         endian: Option<Endian>,
     ) -> Result<usize, Stop> {
-        let order = match self.byte_order(width, endian, ty) {
+        let order = match self.byte_order(width, endian, scope) {
             Ok(e) => e,
             Err(why) => return self.fail(node, why),
         };
@@ -848,12 +1107,12 @@ impl<'a> Parser<'a> {
         &mut self,
         mut node: Node,
         attr: &Attr,
-        ty: &[String],
+        scope: &Scope,
         io: &mut Io,
         width: u8,
         endian: Option<Endian>,
     ) -> Result<usize, Stop> {
-        let order = endian.or(self.meta(ty).1).unwrap_or(Endian::Big);
+        let order = endian.or(self.meta(&scope.ty).0).unwrap_or(Endian::Big);
         let first = io.bits.unwrap_or(io.pos * 8);
         let last = first + width as u64;
         if last > io.end * 8 {
@@ -880,9 +1139,46 @@ impl<'a> Parser<'a> {
         node.value = if width == 1 && attr.enum_ref.is_none() {
             Value::Bool(value == 1)
         } else {
-            self.enumed(value as i128, attr, ty, &mut node)
+            self.enumed(value as i128, attr, &scope.ty, &mut node)
         };
         self.push(node)
+    }
+
+    /// The node an expression names, for `_sizeof`.
+    fn node_of(&self, e: &Expr, s: &Scope) -> Option<usize> {
+        match e {
+            Expr::Name(n) if n == "_root" => Some(0),
+            Expr::Name(n) if n == "_parent" => self.parent_struct(s.node),
+            Expr::Name(n) => self.child(s.node, n),
+            Expr::Member(inner, n) => {
+                let of = self.node_of(inner, s)?;
+                match n.as_str() {
+                    "_parent" => self.parent_struct(of),
+                    "_root" => Some(0),
+                    _ => self.child(of, n),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// `_sizeof` of a node: the bytes it covers, or for a struct still
+    /// being read, the size its type fixes.
+    fn size_of(&self, index: usize) -> Result<Val, String> {
+        match &self.info[index] {
+            Some(frame) if !frame.done => static_size(self, &frame.ty, 0)
+                .map(|n| Val::Int(n as i128))
+                .ok_or_else(|| {
+                    format!(
+                        "the size of '{}' is not known until it is read",
+                        self.nodes[index].name
+                    )
+                }),
+            _ => {
+                let r = &self.nodes[index].range;
+                Ok(Val::Int((r.end - r.start) as i128))
+            }
+        }
     }
 
     /// Where `byte` first is in `range`.
@@ -912,7 +1208,7 @@ impl<'a> Parser<'a> {
         attr: &Attr,
         tref: &TypeRef,
         size: Option<u64>,
-        ty: &[String],
+        scope: &Scope,
         io: &mut Io,
     ) -> Result<usize, Stop> {
         io.bits = None;
@@ -975,7 +1271,7 @@ impl<'a> Parser<'a> {
                 let bytes = self
                     .buffer
                     .slice(value.start..value.start + len.min(STR_KEEP));
-                match attr.encoding.as_deref().or(self.meta(ty).2) {
+                match attr.encoding.as_deref().or(self.meta(&scope.ty).1) {
                     None => {
                         node.problem =
                             Some("a str needs an encoding: set encoding on it or in meta".into());
@@ -1042,6 +1338,9 @@ impl<'a> Parser<'a> {
                 if !any {
                     return Ok(Some("not one of the values allowed".into()));
                 }
+            }
+            if valid.in_enum && matches!(value, Val::Enum(_, None)) {
+                return Ok(Some("not a value its enum names".into()));
             }
             if let Some(e) = &valid.expr {
                 if !self.eval_bool(e, &scope)? {
@@ -1136,6 +1435,7 @@ impl<'a> Parser<'a> {
                     s.it.clone()
                         .ok_or("_ is only inside repeat-until and valid")?
                 }
+                "_sizeof" => self.size_of(s.node)?,
                 _ => self.member(Val::Struct(s.node), name)?,
             },
             Expr::EnumValue { path, value } => {
@@ -1167,6 +1467,10 @@ impl<'a> Parser<'a> {
                     self.eval(no, s)?
                 }
             }
+            Expr::Member(x, name) if name == "_sizeof" => match self.node_of(x, s) {
+                Some(n) => self.size_of(n)?,
+                None => return Err("_sizeof needs a field".into()),
+            },
             Expr::Member(x, name) => {
                 let v = self.eval(x, s)?;
                 self.member(v, name)?
@@ -1197,15 +1501,21 @@ impl<'a> Parser<'a> {
                     .ok_or_else(|| "the root has no _parent".into()),
                 "_io" => Ok(Val::Io(self.scope_of(i).io)),
                 _ => {
-                    let node = &self.nodes[i];
-                    if let Some(&c) = node.children.iter().find(|&&c| self.nodes[c].name == name) {
-                        return self.node_val(c);
-                    }
-                    let spec = match &self.info[i] {
-                        Some((ty, _)) => self.type_at(ty),
-                        None => return Err(format!("there is no field '{name}'")),
+                    let Some(frame) = &self.info[i] else {
+                        return Err(format!("there is no field '{name}'"));
                     };
-                    if spec.instances.iter().any(|inst| inst.id == name) {
+                    let spec = self.type_at(&frame.ty);
+                    // An instance's value, not the field that shows it.
+                    let instance = spec.instances.iter().any(|inst| inst.id == name);
+                    if !instance {
+                        if let Some(c) = self.child(i, name) {
+                            return self.node_val(c);
+                        }
+                    }
+                    if let Some((_, v)) = frame.params.iter().find(|(id, _)| id == name) {
+                        return Ok(v.clone());
+                    }
+                    if instance {
                         return match self.instance_value(i, name)? {
                             Some(v) => Ok(v),
                             None => Err(format!("'{name}' is not present (its if is false)")),
@@ -1229,6 +1539,45 @@ impl<'a> Parser<'a> {
             other => method(other, name, &[]),
         }
     }
+}
+
+/// The bytes a type always takes, if its fields fix them: numbers,
+/// fixed sizes and counts, and types of such fields.
+fn static_size(p: &Parser, ty: &TyPath, depth: usize) -> Option<u64> {
+    if depth > 16 {
+        return None;
+    }
+    let mut bits: u64 = 0;
+    for attr in &p.type_at(ty).seq {
+        let count = match &attr.repeat {
+            Repeat::No => 1,
+            Repeat::Expr(Expr::Int(n)) => u64::try_from(*n).ok()?,
+            _ => return None,
+        };
+        let fixed = match &attr.size {
+            Some(Expr::Int(n)) => Some(u64::try_from(*n).ok()?),
+            Some(_) => return None,
+            None => attr.contents.as_ref().map(|c| c.len() as u64),
+        };
+        let one = match &attr.ty {
+            TypeRef::Bits { width, .. } => {
+                bits += count * *width as u64;
+                continue;
+            }
+            TypeRef::Int { width, .. } | TypeRef::Float { width, .. } => *width as u64,
+            TypeRef::User { name, .. } => match fixed {
+                Some(n) => n,
+                None => static_size(p, &p.resolve_type(ty, name)?, depth + 1)?,
+            },
+            _ => fixed?,
+        };
+        // Present or not, a field of no bytes leaves the size as it is.
+        if attr.cond.is_some() && count * one != 0 {
+            return None;
+        }
+        bits = bits.div_ceil(8) * 8 + count * one * 8;
+    }
+    Some(bits.div_ceil(8))
 }
 
 /// Bytes as a number in `order`.

@@ -25,7 +25,10 @@ is arranged and what must stay true.
   checks it into a `Spec`, `kexpr` is Kaitai's expression language,
   `parse` walks a `Spec` over a `Buffer` into a `Tree` within `Limits`,
   `tree` answers the field at an offset and the fields on screen;
-  `detect` picks a format by signature, then extension). What Kaitai has
+  `detect` picks a format by signature, then extension; `Formats` holds
+  the built-in `.ksy` files of `crates/seize-core/formats` (unchanged
+  gallery copies; see its README) and the user's folder, and resolves
+  imports by id). What Kaitai has
   and seize does not handle yet is a `problem` on the field it affects,
   never a refusal of the whole file.
 - `crates/seize-tui`: the terminal editor, started as `seize tui [FILE]`.
@@ -36,8 +39,8 @@ is arranged and what must stay true.
   Ctrl+H, I, M and J: terminals send them as Backspace, Tab and Enter.
 - `crates/seize-cli`: the `seize` binary. `args` (clap grammar) ->
   `main` (one arm a command). `dump`, `find`, `diff`, `patch`, `inspect`,
-  `as`, `info`; `--json` where a script would read it. Results on stdout,
-  everything else on stderr; exit 1 means "not found" / "they differ", 2 an
+  `as`, `info`, `parse` (fields by a `.ksy`), `formats`; `--json` where a
+  script would read it. Results on stdout, everything else on stderr; exit 1 means "not found" / "they differ", 2 an
   error.
 - `crates/seize-gui`: the `seize-gui [FILE]` window, on rime. `App::step`
   is a pure transition returning `Effect`s; dialogs come through the

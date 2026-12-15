@@ -17,6 +17,7 @@ use seize_core::dump::{self, Class};
 use seize_core::expr::{self, Context};
 use seize_core::inspect::{self, Endian};
 use seize_core::search::{self, Needle, Query};
+use seize_core::structure::{Formats, Limits, Source, Tree, Value};
 use seize_core::{copy, diff, magic, Buffer, Document};
 
 type Result<T> = std::result::Result<T, String>;
@@ -231,14 +232,117 @@ fn run(command: Command) -> Result<ExitCode> {
             seize_tui::run(file.as_deref()).map_err(|e| format!("the terminal: {e}"))?;
             return Ok(ExitCode::SUCCESS);
         }
+        Command::Parse {
+            file,
+            format,
+            field,
+            depth,
+            json,
+        } => {
+            let mut formats = formats();
+            let buffer = open(&file)?;
+            let spec = match &format {
+                Some(name) if name.ends_with(".ksy") || Path::new(name).is_file() => {
+                    formats.load_file(Path::new(name))?.clone()
+                }
+                Some(id) => formats
+                    .get(id)
+                    .ok_or_else(|| format!("no format '{id}' (seize formats lists them)"))?
+                    .clone(),
+                None => match formats.detect(&buffer, extension(&file).as_deref()) {
+                    Some(spec) => spec.clone(),
+                    None => {
+                        eprintln!(
+                            "seize: no format fits {}; name one with --format (seize formats lists them)",
+                            file.display()
+                        );
+                        return Ok(ExitCode::from(1));
+                    }
+                },
+            };
+            let tree = formats.parse(&spec, &buffer, Limits::default());
+            let from = match &field {
+                Some(path) => tree
+                    .find(path)
+                    .ok_or_else(|| format!("no field '{path}' in this file"))?,
+                None => 0,
+            };
+            if json {
+                let value = json!({
+                    "format": tree.format,
+                    "stopped": tree.stopped,
+                    "fields": node_json(&tree, from, depth),
+                });
+                writeln!(out, "{value}").map_err(wrote)?;
+            } else {
+                let digits = dump::offset_digits(buffer.len());
+                print_tree(&mut out, &tree, from, 0, depth, digits).map_err(wrote)?;
+                let problems = tree.problems().count();
+                if problems > 0 {
+                    let fields = if problems == 1 {
+                        "field has a problem"
+                    } else {
+                        "fields have problems"
+                    };
+                    eprintln!("seize: {problems} {fields} (marked !)");
+                }
+            }
+            if let Some(why) = &tree.stopped {
+                eprintln!("seize: {why}; the rest is not read");
+            }
+        }
+        Command::Formats { json } => {
+            let formats = formats();
+            let list = formats.list();
+            if json {
+                let items: Vec<_> = list
+                    .iter()
+                    .map(|(spec, source)| {
+                        json!({
+                            "id": spec.id,
+                            "title": spec.title,
+                            "extensions": spec.extensions,
+                            "license": spec.license,
+                            "source": match source {
+                                Source::Builtin => "built-in".to_string(),
+                                Source::File(path) => path.display().to_string(),
+                            },
+                        })
+                    })
+                    .collect();
+                writeln!(out, "{}", json!(items)).map_err(wrote)?;
+            } else {
+                let width = list.iter().map(|(s, _)| s.id.len()).max().unwrap_or(0);
+                for (spec, source) in &list {
+                    let from = match source {
+                        Source::Builtin => "built-in".to_string(),
+                        Source::File(path) => path.display().to_string(),
+                    };
+                    let mut about: Vec<String> = spec.title.iter().cloned().collect();
+                    if !spec.extensions.is_empty() {
+                        about.push(format!("(.{})", spec.extensions.join(", .")));
+                    }
+                    about.push(format!("[{from}]"));
+                    writeln!(out, "{:width$}  {}", spec.id, about.join(" ")).map_err(wrote)?;
+                }
+                if let Some(dir) = Formats::folder() {
+                    eprintln!("seize: your own formats go in {}", dir.display());
+                }
+            }
+        }
         Command::Info { file, json } => {
             let buffer = open(&file)?;
             let kind = magic::identify(&buffer.slice(0..magic::HEAD as u64));
+            let formats = formats();
+            let format = formats
+                .detect(&buffer, extension(&file).as_deref())
+                .map(|s| s.id.clone());
             if json {
                 let value = json!({
                     "size": buffer.len(),
                     "kind": kind.map(|k| k.name),
                     "extension": kind.map(|k| k.extension),
+                    "format": format,
                 });
                 writeln!(out, "{value}").map_err(wrote)?;
             } else {
@@ -247,11 +351,140 @@ fn run(command: Command) -> Result<ExitCode> {
                     .map_err(wrote)?;
                 let kind = kind.map_or("unknown", |k| k.name);
                 writeln!(out, "kind  {kind}").map_err(wrote)?;
+                if let Some(format) = format {
+                    writeln!(out, "format  {format} (seize parse reads its fields)")
+                        .map_err(wrote)?;
+                }
             }
         }
     }
     out.flush().map_err(wrote)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// The built-in formats and the user's own, saying why any of theirs was
+/// refused.
+fn formats() -> Formats {
+    let (formats, problems) = Formats::standard();
+    for problem in problems {
+        eprintln!("seize: skipping a format: {problem}");
+    }
+    formats
+}
+
+/// A file's extension, for finding its format.
+fn extension(path: &Path) -> Option<String> {
+    path.extension().map(|e| e.to_string_lossy().into_owned())
+}
+
+/// A field's size for the listing: bytes, or bits for a bit field, or `=`
+/// for a value worked out rather than read.
+fn size_text(tree: &Tree, index: usize) -> String {
+    let node = &tree.nodes[index];
+    match &node.bits {
+        Some(bits) => format!("{}b", bits.end - bits.start),
+        None if node.ty == "value" => "=".into(),
+        None => (node.range.end - node.range.start).to_string(),
+    }
+}
+
+/// The fields from `index` down, one a line: offset, size, then
+/// `name: type = value` indented by depth.
+fn print_tree(
+    out: &mut impl Write,
+    tree: &Tree,
+    index: usize,
+    level: usize,
+    depth: Option<usize>,
+    digits: usize,
+) -> io::Result<()> {
+    let node = &tree.nodes[index];
+    let mut line = format!(
+        "{:0digits$x}  {:>8}  {}{}: {}",
+        node.range.start,
+        size_text(tree, index),
+        "  ".repeat(level),
+        node.name,
+        node.ty
+    );
+    let value = tree.show(index);
+    if !value.is_empty() {
+        line.push_str(" = ");
+        line.push_str(&value);
+    }
+    if let Some(problem) = &node.problem {
+        line.push_str("  ! ");
+        line.push_str(problem);
+    }
+    writeln!(out, "{line}")?;
+    if depth.is_some_and(|d| level >= d) {
+        return Ok(());
+    }
+    for &child in &node.children {
+        print_tree(out, tree, child, level + 1, depth, digits)?;
+    }
+    Ok(())
+}
+
+/// A field and those in it, for `--json`.
+fn node_json(tree: &Tree, index: usize, depth: Option<usize>) -> serde_json::Value {
+    let node = &tree.nodes[index];
+    let mut o = json!({
+        "name": node.name,
+        "path": tree.path(index),
+        "type": node.ty,
+        "offset": node.range.start,
+        "size": node.range.end - node.range.start,
+        "text": tree.show(index),
+    });
+    if let Some(bits) = &node.bits {
+        o["bits"] = json!([bits.start, bits.end]);
+    }
+    let number = |n: i128| match (i64::try_from(n), u64::try_from(n)) {
+        (Ok(n), _) => json!(n),
+        (_, Ok(n)) => json!(n),
+        _ => json!(n.to_string()),
+    };
+    match &node.value {
+        Value::Int(n) => o["value"] = number(*n),
+        Value::Float(f) => o["value"] = json!(f),
+        Value::Bool(b) => o["value"] = json!(b),
+        Value::Str { text, whole } => {
+            o["value"] = json!(text);
+            if !whole {
+                o["cut"] = json!(true);
+            }
+        }
+        Value::Enum { value, name } => {
+            o["value"] = number(*value);
+            o["enum"] = json!(name);
+        }
+        Value::Bytes { head, len, .. } => {
+            let hex: String = head.iter().map(|b| format!("{b:02x}")).collect();
+            o["value"] = json!(hex);
+            if head.len() as u64 != *len {
+                o["cut"] = json!(true);
+            }
+        }
+        Value::Array(n) => o["items"] = json!(n),
+        Value::Text(text) => o["value"] = json!(text),
+        Value::Struct | Value::Missing => {}
+    }
+    if let Some(doc) = &node.doc {
+        o["doc"] = json!(doc.trim());
+    }
+    if let Some(problem) = &node.problem {
+        o["problem"] = json!(problem);
+    }
+    if !node.children.is_empty() && depth.is_none_or(|d| d > 0) {
+        let deeper = depth.map(|d| d - 1);
+        o["fields"] = node
+            .children
+            .iter()
+            .map(|&c| node_json(tree, c, deeper))
+            .collect();
+    }
+    o
 }
 
 /// The ANSI colour of a byte's class: zeros dim, text cyan, whitespace

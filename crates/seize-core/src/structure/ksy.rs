@@ -56,8 +56,12 @@ pub struct Meta {
 #[derive(Clone, Debug, PartialEq)]
 pub enum EndianSpec {
     Fixed(Endian),
-    /// `endian: {switch-on: ...}`: not handled yet.
-    Switch,
+    /// `endian: {switch-on: ..., cases: ...}`: worked out as each struct
+    /// of the type starts.
+    Switch {
+        on: Expr,
+        cases: Vec<(Case, Endian)>,
+    },
 }
 
 /// A type: the root, or one under `types`.
@@ -65,8 +69,8 @@ pub enum EndianSpec {
 pub struct TypeSpec {
     pub meta: Meta,
     pub doc: Option<String>,
-    /// It takes `params`: not handled yet.
-    pub params: bool,
+    /// The ids of its `params`, in order.
+    pub params: Vec<String>,
     pub seq: Vec<Attr>,
     pub instances: Vec<Instance>,
     pub types: Vec<(String, TypeSpec)>,
@@ -120,8 +124,13 @@ pub enum InstanceKind {
         enum_ref: Option<String>,
         cond: Option<Expr>,
     },
-    /// Read from somewhere (`pos:`): not handled yet.
-    Parse,
+    /// Read when first used: at `pos` in `io` (the struct's own stream by
+    /// default), or where the struct ends.
+    Parse {
+        attr: Box<Attr>,
+        pos: Option<Expr>,
+        io: Option<Expr>,
+    },
 }
 
 /// What an attribute reads as.
@@ -145,10 +154,12 @@ pub enum TypeRef {
     },
     Str,
     Strz,
-    /// A type under `types`, possibly `outer::inner`.
-    User(String),
-    /// `name(args)`: not handled yet.
-    Params(String),
+    /// A type under `types` (possibly `outer::inner`), or an imported
+    /// format's id; with the arguments for its params.
+    User {
+        name: String,
+        args: Vec<Expr>,
+    },
     Switch {
         on: Expr,
         cases: Vec<(Case, TypeRef)>,
@@ -179,6 +190,8 @@ pub struct Valid {
     pub max: Option<Expr>,
     pub any_of: Option<Vec<Expr>>,
     pub expr: Option<Expr>,
+    /// `in-enum: true`: the value must be one the enum names.
+    pub in_enum: bool,
 }
 
 /// An entry of `seq`.
@@ -424,9 +437,24 @@ fn type_spec(y: &Yaml, path: &str) -> Result<TypeSpec> {
     check_keys(map, TYPE_KEYS, path)?;
     let mut spec = TypeSpec {
         doc: opt_string(map.get(&key("doc")), &join(path, "doc"))?,
-        params: map.contains_key(&key("params")),
         ..TypeSpec::default()
     };
+    if let Some(params) = map.get(&key("params")) {
+        let p = join(path, "params");
+        let Yaml::Array(items) = params else {
+            return refuse(&p, "params is a list");
+        };
+        for (i, item) in items.iter().enumerate() {
+            let ip = format!("{p}[{i}]");
+            match item {
+                Yaml::Hash(param) => match param.get(&key("id")) {
+                    Some(id) => spec.params.push(string(id, &join(&ip, "id"))?),
+                    None => return refuse(&ip, "a param needs an id"),
+                },
+                _ => return refuse(&ip, "a param is a map with an id"),
+            }
+        }
+    }
     if let Some(meta) = map.get(&key("meta")) {
         let meta_path = join(path, "meta");
         let Yaml::Hash(meta) = meta else {
@@ -445,7 +473,31 @@ fn type_spec(y: &Yaml, path: &str) -> Result<TypeSpec> {
                     )
                 }
             },
-            Some(Yaml::Hash(_)) => Some(EndianSpec::Switch),
+            Some(Yaml::Hash(switch)) => {
+                let p = join(&meta_path, "endian");
+                check_keys(switch, &["switch-on", "cases"], &p)?;
+                let on = match switch.get(&key("switch-on")) {
+                    Some(on) => expr(on, &join(&p, "switch-on"))?,
+                    None => return refuse(&p, "a switch needs switch-on"),
+                };
+                let Some(Yaml::Hash(cases_map)) = switch.get(&key("cases")) else {
+                    return refuse(&join(&p, "cases"), "a switch needs cases");
+                };
+                let mut cases = Vec::new();
+                for (k, v) in cases_map {
+                    let cp = join(&p, "cases");
+                    let case = match k {
+                        Yaml::String(s) if s == "_" => Case::Default,
+                        k => Case::Value(expr(k, &cp)?),
+                    };
+                    let word = string(v, &cp)?;
+                    let Some(e) = endian_word(&word) else {
+                        return refuse(&cp, format!("'{word}' is not le or be"));
+                    };
+                    cases.push((case, e));
+                }
+                Some(EndianSpec::Switch { on, cases })
+            }
             Some(other) => {
                 return refuse(
                     &join(&meta_path, "endian"),
@@ -530,7 +582,10 @@ fn enum_spec(y: &Yaml, path: &str) -> Result<EnumSpec> {
                 doc: opt_string(fields.get(&key("doc")), &join(&p, "doc"))?,
             },
             other => EnumValue {
-                id: string(other, &p)?,
+                id: match other {
+                    Yaml::Boolean(b) => b.to_string(),
+                    other => string(other, &p)?,
+                },
                 doc: None,
             },
         };
@@ -559,10 +614,19 @@ fn instance(name: &str, y: &Yaml, path: &str) -> Result<Instance> {
             }
         }
         None => {
-            let mut allowed = ATTR_KEYS.to_vec();
-            allowed.extend(["pos", "io"]);
-            check_keys(map, &allowed, path)?;
-            InstanceKind::Parse
+            let mut attr = attr_with(y, path, 0, &["pos", "io"])?;
+            attr.id = name.to_owned();
+            InstanceKind::Parse {
+                attr: Box::new(attr),
+                pos: map
+                    .get(&key("pos"))
+                    .map(|e| expr(e, &join(path, "pos")))
+                    .transpose()?,
+                io: map
+                    .get(&key("io"))
+                    .map(|e| expr(e, &join(path, "io")))
+                    .transpose()?,
+            }
         }
     };
     Ok(Instance {
@@ -608,20 +672,45 @@ pub fn type_ref(s: &str, path: &str) -> Result<TypeRef> {
         "strz" => return Ok(TypeRef::Strz),
         _ => {}
     }
-    if s.contains('(') {
-        return Ok(TypeRef::Params(s.to_owned()));
+    if let Some(open) = s.find('(') {
+        let name = s[..open].trim();
+        let Some(inner) = s[open + 1..].trim_end().strip_suffix(')') else {
+            return refuse(path, format!("'{s}': a '(' is not closed"));
+        };
+        if !name.split("::").all(is_ident) {
+            return refuse(path, format!("'{name}' is not a type"));
+        }
+        let args = match kexpr::parse(&format!("[{inner}]")) {
+            Ok(Expr::Array(args)) => args,
+            Ok(_) => return refuse(path, format!("'{s}': the arguments are not a list")),
+            Err(e) => return refuse(path, format!("'{s}': {e}")),
+        };
+        return Ok(TypeRef::User {
+            name: name.to_owned(),
+            args,
+        });
     }
     if s.split("::").all(is_ident) {
-        return Ok(TypeRef::User(s.to_owned()));
+        return Ok(TypeRef::User {
+            name: s.to_owned(),
+            args: Vec::new(),
+        });
     }
     refuse(path, format!("'{s}' is not a type"))
 }
 
 fn attr(y: &Yaml, path: &str, index: usize) -> Result<Attr> {
+    attr_with(y, path, index, &[])
+}
+
+/// An attribute, allowing `extra` keys besides a seq field's.
+fn attr_with(y: &Yaml, path: &str, index: usize, extra: &[&str]) -> Result<Attr> {
     let Yaml::Hash(map) = y else {
         return refuse(path, "a field is a map of keys");
     };
-    check_keys(map, ATTR_KEYS, path)?;
+    let mut allowed = ATTR_KEYS.to_vec();
+    allowed.extend_from_slice(extra);
+    check_keys(map, &allowed, path)?;
     let get = |k: &str| map.get(&key(k));
     let at = |k: &str| join(path, k);
     let id = match get("id") {
@@ -700,7 +789,7 @@ fn attr(y: &Yaml, path: &str, index: usize) -> Result<Attr> {
         None => None,
         Some(Yaml::Hash(v)) => {
             let p = at("valid");
-            check_keys(v, &["eq", "min", "max", "any-of", "expr"], &p)?;
+            check_keys(v, &["eq", "min", "max", "any-of", "expr", "in-enum"], &p)?;
             let one = |k: &str| v.get(&key(k)).map(|e| expr(e, &join(&p, k))).transpose();
             Some(Valid {
                 eq: one("eq")?,
@@ -717,6 +806,10 @@ fn attr(y: &Yaml, path: &str, index: usize) -> Result<Attr> {
                     Some(_) => return refuse(&join(&p, "any-of"), "expected a list"),
                 },
                 expr: one("expr")?,
+                in_enum: match v.get(&key("in-enum")) {
+                    Some(b) => boolean(b, &join(&p, "in-enum"))?,
+                    None => false,
+                },
             })
         }
         Some(e) => Some(Valid {
@@ -827,10 +920,24 @@ mod tests {
             }
         );
         assert_eq!(t("strz"), TypeRef::Strz);
-        assert_eq!(t("outer::inner"), TypeRef::User("outer::inner".into()));
-        assert_eq!(t("blob(4)"), TypeRef::Params("blob(4)".into()));
+        let user = |name: &str, args: Vec<Expr>| TypeRef::User {
+            name: name.into(),
+            args,
+        };
+        assert_eq!(t("outer::inner"), user("outer::inner", vec![]));
+        assert_eq!(
+            t("blob(4, a.b)"),
+            user(
+                "blob",
+                vec![
+                    Expr::Int(4),
+                    Expr::Member(Box::new(Expr::Name("a".into())), "b".into())
+                ]
+            )
+        );
         // A type of our own that happens to end in le.
-        assert_eq!(t("table"), TypeRef::User("table".into()));
+        assert_eq!(t("table"), user("table", vec![]));
+        assert!(type_ref("blob(4", "t").is_err());
         assert!(type_ref("u3", "t").is_err());
         assert!(type_ref("b65", "t").is_err());
         assert!(type_ref("Bad", "t").is_err());

@@ -6,6 +6,8 @@ use std::process::{Command, Output};
 fn seize(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_seize"))
         .args(args)
+        // Only the built-in formats: never the user's own folder.
+        .env("SEIZE_FORMATS", "/no/such/seize/formats")
         .output()
         .expect("seize runs")
 }
@@ -123,8 +125,114 @@ fn info_names_the_kind() {
     let out = stdout(&seize(&["info", &f, "--json"]));
     assert_eq!(
         out,
-        "{\"extension\":\"png\",\"kind\":\"PNG image\",\"size\":10}\n"
+        "{\"extension\":\"png\",\"format\":\"png\",\"kind\":\"PNG image\",\"size\":10}\n"
     );
     let missing = seize(&["info", "/no/such/file"]);
     assert_eq!(missing.status.code(), Some(2));
+}
+
+/// A gzip header: a name, then eight bytes of body, the CRC and the length.
+fn gzip() -> Vec<u8> {
+    let mut b = vec![0x1f, 0x8b, 8, 0b1000, 0x78, 0x56, 0x34, 0x12, 0, 3];
+    b.extend_from_slice(b"notes.txt\0");
+    b.extend_from_slice(&[0xcb, 0x48, 0, 0, 0x20, 0x30, 0x3a, 0x36, 6, 0, 0, 0]);
+    b
+}
+
+#[test]
+fn parse_lists_fields_found_by_the_first_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = file(dir.path(), "a.gz", &gzip());
+    let out = seize(&["parse", &f]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "00000000        32  gzip: gzip");
+    for want in [
+        "00000003        1b      has_name: b1 = true",
+        "00000004         4    mod_time: u4le = 305419896 (0x12345678)",
+        "00000009         1    os: u1 = unix (3)",
+    ] {
+        assert!(lines.contains(&want), "{want:?} in {text}");
+    }
+    // One field, no levels in.
+    let flags = stdout(&seize(&["parse", &f, "--field", "flags", "-d", "0"]));
+    assert_eq!(flags, "00000003         1  flags: flags\n");
+}
+
+#[test]
+fn parse_as_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = file(dir.path(), "a.gz", &gzip());
+    let out = stdout(&seize(&["parse", &f, "--json", "--field", "os"]));
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["format"], "gzip");
+    assert_eq!(v["fields"]["path"], "os");
+    assert_eq!(v["fields"]["offset"], 9);
+    assert_eq!(v["fields"]["value"], 3);
+    assert_eq!(v["fields"]["enum"], "unix");
+    assert_eq!(v["fields"]["text"], "unix (3)");
+    let field = |depth: &str| {
+        let out = stdout(&seize(&["parse", &f, "--json", "-d", depth]));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        v["fields"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "flags")
+            .unwrap()
+            .clone()
+    };
+    assert!(
+        field("1").get("fields").is_none(),
+        "-d 1: the root's fields only"
+    );
+    let flags = field("2");
+    let has_name = flags["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "has_name")
+        .unwrap();
+    assert_eq!(has_name["bits"], serde_json::json!([28, 29]));
+    assert_eq!(has_name["value"], true);
+}
+
+#[test]
+fn parse_with_a_format_named_or_a_ksy_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = file(dir.path(), "data", &[1, 2, 3]);
+    let ksy = file(
+        dir.path(),
+        "mine.ksy",
+        b"meta: {id: mine}\nseq: [{id: a, type: u1}, {id: rest, size-eos: true}]",
+    );
+    let out = stdout(&seize(&["parse", &f, "--format", &ksy]));
+    assert_eq!(
+        out,
+        "00000000         3  mine: mine\n00000000         1    a: u1 = 1\n00000001         2    rest: bytes = 02 03 (2 bytes)\n"
+    );
+    let gz = file(dir.path(), "x", &gzip());
+    assert!(stdout(&seize(&["parse", &gz, "-f", "gzip", "-d", "0"])).contains("gzip: gzip"));
+}
+
+#[test]
+fn formats_lists_the_built_in_ones() {
+    let out = stdout(&seize(&["formats"]));
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("png ") && l.ends_with("[built-in]")),
+        "{out}"
+    );
+    let json = stdout(&seize(&["formats", "--json"]));
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(v
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["id"] == "elf" && f["license"] == "CC0-1.0"));
 }

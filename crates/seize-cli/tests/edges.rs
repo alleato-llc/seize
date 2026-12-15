@@ -7,6 +7,8 @@ use std::process::{Command, Output};
 fn seize(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_seize"))
         .args(args)
+        // Only the built-in formats: never the user's own folder.
+        .env("SEIZE_FORMATS", "/no/such/seize/formats")
         .output()
         .expect("seize runs")
 }
@@ -87,7 +89,7 @@ fn an_empty_file_dumps_nothing_and_finds_nothing() {
     let info = seize(&["info", &f, "--json"]);
     assert_eq!(
         stdout(&info),
-        "{\"extension\":null,\"kind\":null,\"size\":0}\n"
+        "{\"extension\":null,\"format\":null,\"kind\":null,\"size\":0}\n"
     );
     refused(&seize(&["inspect", &f, "0"]), "past the last byte");
     let a = seize(&["as", "hex", &f]);
@@ -222,4 +224,88 @@ fn as_refuses_more_than_64_mib_unless_asked_for_less() {
     assert_eq!(stdout(&seize(&["as", "hex", &f, "-n", "2"])), "0000\n");
     assert!(seize(&["as", "hex", &f, "-s", "end-64m"]).status.success());
     refused(&seize(&["as", "nope", &f]), "invalid value");
+}
+
+#[test]
+fn parse_refusals_and_files_no_format_fits() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = file(dir.path(), "notes.txt", b"just text");
+    let none = seize(&["parse", &text]);
+    assert_eq!(none.status.code(), Some(1), "no format fits: not found");
+    assert!(stderr(&none).contains("no format fits"));
+    assert!(none.stdout.is_empty());
+    let empty = file(dir.path(), "empty", b"");
+    assert_eq!(seize(&["parse", &empty]).status.code(), Some(1));
+    refused(&seize(&["parse", &text, "-f", "nope"]), "no format 'nope'");
+    let bad = file(
+        dir.path(),
+        "bad.ksy",
+        b"meta: {id: x}\nseq: [{id: a, type: u3}]",
+    );
+    refused(
+        &seize(&["parse", &text, "-f", &bad]),
+        "seq[0].type: 'u3' is not a size Kaitai has",
+    );
+    refused(
+        &seize(&["parse", &text, "-f", "/no/such.ksy"]),
+        "cannot read /no/such.ksy",
+    );
+    refused(
+        &seize(&["parse", "/no/such/file", "-f", "png"]),
+        "cannot open",
+    );
+    let gz = file(dir.path(), "a.gz", &[0x1f, 0x8b, 8, 0]);
+    refused(
+        &seize(&["parse", &gz, "--field", "nowhere"]),
+        "no field 'nowhere'",
+    );
+}
+
+#[test]
+fn parse_marks_problems_and_says_how_many() {
+    let dir = tempfile::tempdir().unwrap();
+    // A gzip header cut short after its flags.
+    let gz = file(dir.path(), "a.gz", &[0x1f, 0x8b, 8, 0, 1]);
+    let out = seize(&["parse", &gz]);
+    assert!(out.status.success());
+    assert!(
+        stdout(&out).contains("mod_time: u4le  ! needs 4 bytes, but only 1 left"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stderr(&out).contains("1 field has a problem (marked !)"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn a_broken_format_of_your_own_is_skipped_with_why() {
+    let dir = tempfile::tempdir().unwrap();
+    file(dir.path(), "broken.ksy", b"meta: {id: Broken}");
+    file(
+        dir.path(),
+        "mine.ksy",
+        b"meta: {id: mine}\nseq: [{id: a, type: u1}]",
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_seize"))
+        .args(["formats"])
+        .env("SEIZE_FORMATS", dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(
+        stderr(&out).contains("skipping a format:"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("broken.ksy: meta.id: 'Broken' is not an id"));
+    let mine = dir.path().join("mine.ksy");
+    let listed = stdout(&out);
+    let line = listed
+        .lines()
+        .find(|l| l.starts_with("mine "))
+        .expect("mine is listed");
+    assert!(line.ends_with(&format!("[{}]", mine.display())), "{line}");
 }

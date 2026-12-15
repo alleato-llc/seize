@@ -64,11 +64,45 @@ seize diff  a.bin b.bin                  # runs of differing bytes; exits 1 if a
 seize patch file.bin 0x10 'de ad be ef'  # --insert, --delete N, --out other.bin
 seize inspect file.bin 0x40 -b           # the inspector, big-endian; --json
 seize as rust file.bin -n 16             # hex, spaced, c, rust, python, base64, text
-seize info  file.bin                     # size and kind
+seize info  file.bin                     # size, kind and format
+seize parse file.png                     # its fields: --field ihdr, -d 2, --json
+seize formats                            # the formats parse knows
 seize tui   file.bin                     # edit it in the terminal
 ```
 
 Offsets and lengths take the same expressions as Go to.
+
+## File structure
+
+`seize parse` reads a file's fields from a
+[Kaitai Struct](https://kaitai.io) format (`.ksy`): its header, its chunks,
+its tables, each a name over a range of bytes with what it reads as.
+
+```
+$ seize parse image.png -d 2
+00000000    183551  png: png
+00000000         8    magic: bytes = 89 50 4e 47 0d 0a 1a 0a (8 bytes)
+00000008         4    ihdr_len: u4be = 13 (0xd)
+0000000c         4    ihdr_type: bytes = 49 48 44 52 (4 bytes)
+00000010        13    ihdr: ihdr_chunk
+00000010         4      width: u4be = 548 (0x224)
+00000014         4      height: u4be = 547 (0x223)
+...
+```
+
+The format is found from the file's first bytes, or named with
+`--format png` or `--format my.ksy`. seize ships with formats from the
+[Kaitai format gallery](https://github.com/kaitai-io/kaitai_struct_formats):
+BMP, GIF, PNG, TGA, ICO, EXIF, ICC, gzip, ZIP, cpio, ELF, Mach-O, PE, Java
+class, SQLite, dBase, AU and RIFF (`crates/seize-core/formats`). Your own go
+in `~/.config/seize/formats` (or `$SEIZE_FORMATS`); one with the id of a
+built-in format takes its place.
+
+seize reads the `.ksy` itself rather than compiling it. What it does not
+handle (`process`, such as zlib, and `sizeof<>`) is marked on the field it
+affects, and the rest of the file is still read; a field that cannot be
+read says why (`! needs 4 bytes, but only 1 left`). A parse stops after
+100,000 fields.
 
 ## Building
 
