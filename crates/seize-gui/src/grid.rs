@@ -88,6 +88,11 @@ pub struct Grid<'a, M> {
     pub pane: Pane,
     pub selection: Option<Range<u64>>,
     pub matches: Vec<Range<u64>>,
+    /// The file's fields on screen, by where they start, each with whether
+    /// it takes the other shade (so neighbours tell apart).
+    pub bands: Vec<(Range<u64>, bool)>,
+    /// The bytes of the field picked.
+    pub field: Option<Range<u64>>,
     pub palette: Palette,
     pub on_event: Box<dyn Fn(GridEvent) -> M + 'a>,
 }
@@ -275,7 +280,8 @@ fn outline(renderer: &mut impl renderer::Renderer, bounds: Rectangle, color: Col
     );
 }
 
-fn tint(color: Color, alpha: f32) -> Color {
+/// `color` at `alpha`: the light shades behind bytes and rows.
+pub fn tint(color: Color, alpha: f32) -> Color {
     Color { a: alpha, ..color }
 }
 
@@ -554,6 +560,52 @@ where
                 offset_color,
                 body,
             );
+
+            // Fields: a light band each, neighbours in turn, the picked one
+            // in the accent; matches and the selection go over them.
+            let band_of = |offset: u64| {
+                let after = self.bands.partition_point(|(r, _)| r.start <= offset);
+                self.bands[..after]
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(&offset))
+            };
+            let picked = |offset: u64| self.field.as_ref().is_some_and(|r| r.contains(&offset));
+            for (i, _) in row.bytes.iter().enumerate() {
+                let at = row.offset + i as u64;
+                let band = band_of(at);
+                let shade = if picked(at) {
+                    tint(p.accent, 0.24)
+                } else if let Some((_, other)) = band {
+                    tint(p.ink, if *other { 0.08 } else { 0.04 })
+                } else {
+                    continue;
+                };
+                let next = at + 1;
+                let joined = i + 1 < row.bytes.len()
+                    && if picked(at) {
+                        picked(next)
+                    } else {
+                        band.map(|(r, _)| r) == band_of(next).map(|(r, _)| r) && !picked(next)
+                    };
+                let hex = g.x(g.hex_col() + Geometry::hex_of(i));
+                let hex_width = if joined {
+                    (Geometry::hex_of(i + 1) - Geometry::hex_of(i)) as f32 * g.cw
+                } else {
+                    2.0 * g.cw
+                };
+                let y = g.row_y(n);
+                fill(
+                    renderer,
+                    Rectangle::new(Point::new(hex, y), Size::new(hex_width, ROW)),
+                    shade,
+                );
+                fill(
+                    renderer,
+                    Rectangle::new(Point::new(g.x(g.text_col() + i), y), Size::new(g.cw, ROW)),
+                    shade,
+                );
+            }
 
             // Backgrounds: matches, then the selection over them.
             for (i, _) in row.bytes.iter().enumerate() {

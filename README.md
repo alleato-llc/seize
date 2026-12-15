@@ -44,6 +44,14 @@ cargo run --release -p seize-gui -- path/to/file
 | ⌘Z, ⇧⌘Z | undo, redo |
 | ⌘O, ⌘S, ⇧⌘S, ⌘N | open, save, save as, new |
 | Shift + arrows, click, drag | select |
+| ⌘T | the file's fields or the inspector |
+| ⌥↑, ⌥↓ | previous, next field |
+| ⌘E | select the field (again: the field around it) |
+
+The Fields panel lists the file's fields round the one at the cursor;
+click one to select its bytes, or its arrow to open it. The grid shades
+each field's bytes, the picked one in the accent colour. Choose the format
+above the list, or open a `.ksy` of your own.
 
 ## The terminal
 

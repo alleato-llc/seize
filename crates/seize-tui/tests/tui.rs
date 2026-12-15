@@ -286,6 +286,9 @@ fn alt_arrows_go_field_to_field_and_ctrl_l_selects_one() {
     assert_eq!(s.app.editor.selection(), Some(3..4));
     s.ctrl('l');
     assert!(s.shows("flags: 1 bytes at 0x3"), "{:#?}", s.screen(120, 30));
+    // Pressed on, it keeps widening, never back.
+    s.ctrl('l');
+    assert!(s.shows("flags: 1 bytes at 0x3"));
     // A copy of the selected field copies its bytes.
     s.app.editor.move_to(4, false);
     s.press(KeyCode::Esc);

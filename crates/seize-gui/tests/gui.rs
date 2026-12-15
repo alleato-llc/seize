@@ -10,7 +10,7 @@ use common::Session;
 use rime::testing::Harness;
 use seize_core::search::Query;
 use seize_core::{Mode, Pane};
-use seize_gui::app::{FIND_FIELD, GOTO_FIELD};
+use seize_gui::app::{FormatChoice, Side, FIND_FIELD, GOTO_FIELD};
 use seize_gui::grid::GridEvent;
 use seize_gui::{Key, Message, Press, Unsaved};
 
@@ -257,4 +257,187 @@ fn shots() {
         let name = if dark { "dark.png" } else { "light.png" };
         rime::testing::write_png(&dir.join(name), &image);
     }
+}
+
+/// A PNG's signature, IHDR and a tEXt chunk, then the end.
+pub fn png() -> Vec<u8> {
+    fn chunk(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut c = (body.len() as u32).to_be_bytes().to_vec();
+        c.extend_from_slice(kind);
+        c.extend_from_slice(body);
+        c.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        c
+    }
+    let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = 640u32.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&480u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    b.extend(chunk(b"IHDR", &ihdr));
+    b.extend(chunk(b"tEXt", b"Title\0A test image for seize"));
+    b.extend(chunk(b"IEND", &[]));
+    b
+}
+
+/// `SEIZE_SHOTS=<dir>`: the fields of a PNG, light and dark.
+#[test]
+fn shots_fields() {
+    let Some(dir) = std::env::var_os("SEIZE_SHOTS") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::with_fields("image.png", &png());
+    s.send(Message::Grid(GridEvent::Fits(30)));
+    s.send(Message::Side(seize_gui::app::Side::Fields));
+    s.send(Message::GotoInput("0x14".into()));
+    s.send(Message::GotoSubmit);
+    for dark in [false, true] {
+        s.send(Message::SystemAppearance(dark));
+        let theme = s.app.palette().surface_theme("seize");
+        let image = rime::testing::render(s.view(), &theme, s.size());
+        let name = if dark {
+            "fields-dark.png"
+        } else {
+            "fields-light.png"
+        };
+        rime::testing::write_png(&dir.join(name), &image);
+    }
+}
+
+fn path_of(s: &Session, index: usize) -> String {
+    s.app.outline.as_ref().unwrap().tree().unwrap().path(index)
+}
+
+fn picked(s: &Session) -> String {
+    let outline = s.app.outline.as_ref().unwrap();
+    path_of(s, outline.picked().expect("a field is picked"))
+}
+
+#[test]
+fn the_fields_follow_the_cursor_and_select_on_a_click() {
+    let mut s = Session::with_fields("image.png", &png());
+    s.send(Message::Side(Side::Fields));
+    assert_eq!(s.app.format_choice(), FormatChoice(Some("png".into())));
+    s.send(Message::GotoInput("0x14".into()));
+    s.send(Message::GotoSubmit);
+    assert_eq!(picked(&s), "ihdr.height");
+    // The rows: the root's fields, ihdr open round the one picked.
+    let (rows, total) = s.app.field_rows();
+    assert_eq!(rows.len(), total);
+    let names: Vec<String> = rows.iter().map(|r| path_of(&s, r.index)).collect();
+    assert!(names.contains(&"ihdr.width".to_string()), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.starts_with("chunks[")),
+        "chunks is closed"
+    );
+    // The grid is handed the fields on screen and the one picked.
+    let (bands, field) = s.app.field_bands();
+    assert_eq!(field, Some(0x14..0x18));
+    assert!(
+        bands.iter().any(|(r, _)| *r == (0x10..0x14)),
+        "width's bytes"
+    );
+    // A click on a row picks it and selects its bytes.
+    let chunks = s
+        .app
+        .outline
+        .as_ref()
+        .unwrap()
+        .tree()
+        .unwrap()
+        .find("chunks")
+        .unwrap();
+    s.send(Message::FieldToggle(chunks));
+    let text = s
+        .app
+        .outline
+        .as_ref()
+        .unwrap()
+        .tree()
+        .unwrap()
+        .find("chunks[0].body.text")
+        .unwrap();
+    s.send(Message::Field(text));
+    assert_eq!(picked(&s), "chunks[0].body.text");
+    let span = s.app.outline.as_ref().unwrap().span(text).unwrap();
+    assert_eq!(s.app.editor.selection(), Some(span.clone()));
+    assert_eq!(
+        s.app.status_left(),
+        format!(
+            "chunks[0].body.text: {} bytes at {:#x}",
+            span.end - span.start,
+            span.start
+        )
+    );
+    // The view lists it all without trouble.
+    s.view();
+}
+
+#[test]
+fn keys_go_field_to_field_and_widen_the_selection() {
+    let mut s = Session::with_fields("image.png", &png());
+    let alt = |key| Press {
+        alt: true,
+        ..Press::key(key)
+    };
+    s.key(alt(Key::Down));
+    assert_eq!(s.app.side, Side::Fields, "Alt-arrows show the fields");
+    assert_eq!(s.app.editor.cursor(), 8);
+    s.key(alt(Key::Down));
+    s.key(alt(Key::Down));
+    assert_eq!(s.app.editor.cursor(), 0x10, "ihdr.width");
+    s.key(alt(Key::Up));
+    assert_eq!(s.app.editor.cursor(), 0xc);
+    s.send(Message::GotoInput("0x11".into()));
+    s.send(Message::GotoSubmit);
+    s.key(Press::command('e'));
+    assert_eq!(s.app.editor.selection(), Some(0x10..0x14));
+    s.key(Press::command('e'));
+    assert_eq!(s.app.editor.selection(), Some(0x10..0x1d), "all of ihdr");
+    s.key(Press::command('e'));
+    assert_eq!(
+        s.app.editor.selection(),
+        Some(0x10..0x1d),
+        "never the whole file"
+    );
+    s.key(Press::command('c'));
+    assert!(s
+        .copied
+        .last()
+        .unwrap()
+        .starts_with("00 00 02 80 00 00 01 e0"));
+    s.key(Press::command('t'));
+    assert_eq!(s.app.side, Side::Inspector);
+}
+
+#[test]
+fn an_edit_reads_the_fields_again_and_a_format_can_be_chosen() {
+    let mut s = Session::with_fields("image.png", &png());
+    s.send(Message::Side(Side::Fields));
+    s.send(Message::GotoInput("0x13".into()));
+    s.send(Message::GotoSubmit);
+    s.type_text("ff");
+    let tree = s.app.outline.as_ref().unwrap().tree().unwrap();
+    assert_eq!(tree.show(tree.find("ihdr.width").unwrap()), "767 (0x2ff)");
+    // Another format, then the file's own again.
+    let ksy = s.file(
+        "two.ksy",
+        b"meta: {id: two, endian: be}\nseq: [{id: a, type: u4}, {id: b, type: u4}]",
+    );
+    s.dialogs.path(&ksy);
+    s.send(Message::OpenFormat);
+    assert_eq!(s.app.status_left(), "Fields read as two");
+    assert!(s
+        .app
+        .format_choices
+        .contains(&FormatChoice(Some("two".into()))));
+    assert_eq!(s.app.format_choice(), FormatChoice(Some("two".into())));
+    s.send(Message::Format(FormatChoice(None)));
+    assert_eq!(s.app.format_choice(), FormatChoice(Some("png".into())));
+    // Opening another file forgets the format named.
+    let other = s.file("b.gz", &[0x1f, 0x8b, 8, 0]);
+    s.dialogs.unsaved(Unsaved::Discard);
+    s.dialogs.path(&other);
+    s.send(Message::Open);
+    assert_eq!(s.app.format_choice(), FormatChoice(Some("gzip".into())));
 }

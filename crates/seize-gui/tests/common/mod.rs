@@ -66,6 +66,13 @@ impl Dialogs for Script {
         }
     }
 
+    fn open_format(&self) -> Option<PathBuf> {
+        match self.next("Open format") {
+            Answer::Path(path) => path,
+            other => panic!("Open format answered with {other:?}"),
+        }
+    }
+
     fn unsaved(&self, name: &str) -> Unsaved {
         match self.next(&format!("Unsaved {name}")) {
             Answer::Unsaved(answer) => answer,
@@ -103,6 +110,19 @@ impl Session {
     pub fn with(bytes: &[u8]) -> Session {
         let mut s = Session::new();
         let path = s.file("a.bin", bytes);
+        s.dialogs.path(&path);
+        s.send(Message::Open);
+        s
+    }
+
+    /// A session with `name` holding `bytes` open, its fields read by
+    /// the built-in formats only (never the user's own folder).
+    pub fn with_fields(name: &str, bytes: &[u8]) -> Session {
+        let mut s = Session::new();
+        let blank = App::new(Box::new(s.dialogs.clone()));
+        let app = std::mem::replace(&mut s.app, blank);
+        s.app = app.with_formats(seize_core::structure::Formats::builtin());
+        let path = s.file(name, bytes);
         s.dialogs.path(&path);
         s.send(Message::Open);
         s

@@ -77,6 +77,9 @@ pub struct App {
     pub side: Side,
     /// The file's fields; made the first time they are shown.
     pub outline: Option<Outline>,
+    /// Where the cursor was when the fields last followed it: they follow
+    /// it only when it moves, so a field picked otherwise stays picked.
+    followed: Option<u64>,
     quit: bool,
 }
 
@@ -98,6 +101,7 @@ impl App {
             kind: None,
             side: Side::Inspector,
             outline: None,
+            followed: None,
             quit: false,
         }
     }
@@ -154,6 +158,7 @@ impl App {
                 if let Some(outline) = &mut self.outline {
                     outline.reset();
                 }
+                self.followed = None;
                 self.fields();
                 self.say(format!("Opened {}", path.display()));
             }
@@ -219,9 +224,13 @@ impl App {
             return;
         }
         self.make_outline();
+        let cursor = self.editor.cursor();
         if let Some(outline) = &mut self.outline {
             outline.refresh(self.editor.doc());
-            outline.follow(self.editor.cursor());
+            if self.followed != Some(cursor) {
+                outline.follow(cursor);
+                self.followed = Some(cursor);
+            }
         }
     }
 
@@ -432,32 +441,19 @@ impl App {
         let Some(outline) = &mut self.outline else {
             return;
         };
-        let Some(tree) = outline.tree() else {
+        if outline.tree().is_none() {
             let why = outline.why_none().unwrap_or("No fields").to_owned();
             self.refuse(format!("{why}: ^D to name a format"));
             return;
-        };
-        let Some(mut index) = outline.picked() else {
+        }
+        let Some(index) = outline.to_select(selection.as_ref()) else {
             self.refuse("No field here");
             return;
         };
-        // Already selected: the field around it.
-        while selection.as_ref() == Some(&tree.nodes[index].range)
-            || tree.nodes[index].range.is_empty()
-        {
-            match tree.nodes[index].parent {
-                Some(p) if p != 0 => index = p,
-                _ => break,
-            }
-        }
-        let node = &tree.nodes[index];
-        let (range, path) = (node.range.clone(), tree.path(index));
-        if range.is_empty() {
-            self.refuse(format!("{path} has no bytes"));
-            return;
-        }
-        outline.pick(index);
+        let Some(tree) = outline.tree() else { return };
+        let (range, path) = (tree.nodes[index].range.clone(), tree.path(index));
         self.editor.select(range.clone());
+        self.followed = Some(self.editor.cursor());
         self.say(format!(
             "{path}: {} bytes at {:#x}",
             range.end - range.start,
@@ -650,9 +646,7 @@ impl App {
                     Ok(id) => self.say(format!("Fields read as {id}")),
                     Err(why) => self.refuse(why),
                 }
-                if let Some(outline) = &mut self.outline {
-                    outline.follow(self.editor.cursor());
-                }
+                self.followed = None;
             }
             Prompt::Unsaved(_) => {}
         }

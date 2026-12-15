@@ -232,6 +232,26 @@ impl Outline {
         Some(index)
     }
 
+    /// The field to select, picked: the one picked, or, when `selected`
+    /// already covers it (or it has no bytes), the field around it.
+    pub fn to_select(&mut self, selected: Option<&Range<u64>>) -> Option<usize> {
+        let tree = self.tree.as_ref()?;
+        let mut index = self.picked()?;
+        loop {
+            let node = &tree.nodes[index];
+            let covered = selected == Some(&node.range) || node.range.is_empty();
+            match node.parent {
+                Some(parent) if covered && parent != 0 => index = parent,
+                _ => break,
+            }
+        }
+        if tree.nodes[index].range.is_empty() {
+            return None;
+        }
+        self.pick(index);
+        Some(index)
+    }
+
     /// The bytes a field covers.
     pub fn span(&self, index: usize) -> Option<Range<u64>> {
         Some(self.tree.as_ref()?.nodes.get(index)?.range.clone())
@@ -309,6 +329,17 @@ mod tests {
         o.toggle(head);
         assert_eq!(names(&o), ["magic", "head", "tail"]);
         assert_eq!(o.next_field(0, true), Some(1));
+        // Selecting widens: the field, then the one around it.
+        o.follow(1);
+        let a = o.to_select(None).unwrap();
+        assert_eq!(o.span(a), Some(1..2));
+        let head = o.to_select(Some(&(1..2))).unwrap();
+        assert_eq!(o.span(head), Some(1..3));
+        assert_eq!(
+            o.to_select(Some(&(1..3))),
+            Some(head),
+            "the root is not selected"
+        );
         assert_eq!(o.next_field(3, true), None);
         assert_eq!(o.next_field(3, false), Some(2));
     }

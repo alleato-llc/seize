@@ -48,8 +48,11 @@ is arranged and what must stay true.
   iced's key presses into `Press`es (kept out of `main.rs` so it is
   tested). `grid` is the hex grid, a custom widget that draws the rows it
   is handed and turns the pointer into `GridEvent`s (it reports how
-  many rows fit with `Fits`); a candidate for rime once a second app wants
-  it. `icon` draws `assets/icon.svg`. Built on rime: read
+  many rows fit with `Fits`), and shades the field bands it is handed; a
+  candidate for rime once a second app wants it. The Fields panel and the
+  terminal's ^T column both drive `structure::Outline`, refreshed on
+  `Document::changes` and following the cursor only when it moves; the
+  rule for widening a field selection is `Outline::to_select`. `icon` draws `assets/icon.svg`. Built on rime: read
   `../rime/ICED.md` before writing iced code.
 
 Sibling path dependency: `../rime/rime`.

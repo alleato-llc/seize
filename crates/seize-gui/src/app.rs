@@ -11,6 +11,7 @@ use seize_core::editor::WIDTHS;
 use seize_core::inspect::Endian;
 use seize_core::magic::{self, Kind};
 use seize_core::search::{self, Direction, Needle, Query};
+use seize_core::structure::{Formats, Outline, Row as FieldRow};
 use seize_core::viewport::Viewport;
 use seize_core::{Document, Editor, Mode, Pane, Refusal};
 
@@ -36,7 +37,37 @@ pub trait Dialogs {
     fn save(&self, name: &str) -> Option<PathBuf>;
     /// Whether to save the changes to `name` first.
     fn unsaved(&self, name: &str) -> Unsaved;
+    /// A Kaitai Struct format (`.ksy`) to read the fields by.
+    fn open_format(&self) -> Option<PathBuf>;
 }
+
+/// What the side panel shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Inspector,
+    /// The file's fields, by a Kaitai format.
+    Fields,
+}
+
+/// A format to read the fields by, for the picker: one by id, or whichever
+/// the file's first bytes fit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormatChoice(pub Option<String>);
+
+impl std::fmt::Display for FormatChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(id) => f.write_str(id),
+            None => f.write_str("From the file"),
+        }
+    }
+}
+
+/// A field's bytes on screen, and whether it takes the other of two shades.
+pub type Band = (std::ops::Range<u64>, bool);
+
+/// The most rows of fields the panel lists at once, round the one picked.
+pub const FIELD_ROWS: usize = 200;
 
 /// What the window's own title bar asks of the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +177,14 @@ pub enum Message {
     WindowOpened(iced::window::Id),
     CloseRequested(iced::window::Id),
     Window(WindowAction),
+    Side(Side),
+    /// A field's row was clicked: pick it and select its bytes.
+    Field(usize),
+    /// Show or hide the fields inside one.
+    FieldToggle(usize),
+    Format(FormatChoice),
+    /// Choose a `.ksy` to read the fields by.
+    OpenFormat,
 }
 
 /// Work for the runtime.
@@ -199,6 +238,14 @@ pub struct App {
     pub window: Option<iced::window::Id>,
     /// [`App::title`], kept for the view to borrow.
     pub title_text: String,
+    pub side: Side,
+    /// The file's fields; made the first time they are shown.
+    pub outline: Option<Outline>,
+    /// The formats for the picker, kept for the view to borrow.
+    pub format_choices: Vec<FormatChoice>,
+    /// Where the cursor was when the fields last followed it: they follow
+    /// it only when it moves, so a field picked otherwise stays picked.
+    followed: Option<u64>,
 }
 
 impl App {
@@ -223,7 +270,209 @@ impl App {
             title_bar: rime::native::UNIFIED_TITLE_BAR,
             window: None,
             title_text: "Untitled \u{2014} seize".into(),
+            side: Side::Inspector,
+            outline: None,
+            format_choices: Vec::new(),
+            followed: None,
         }
+    }
+
+    /// Use `formats` for the fields rather than the built-in ones and the
+    /// user's own (for tests).
+    pub fn with_formats(mut self, formats: Formats) -> App {
+        self.set_outline(Outline::new(formats));
+        self
+    }
+
+    fn set_outline(&mut self, outline: Outline) {
+        self.format_choices = std::iter::once(FormatChoice(None))
+            .chain(
+                outline
+                    .formats()
+                    .list()
+                    .into_iter()
+                    .map(|(spec, _)| FormatChoice(Some(spec.id.clone()))),
+            )
+            .collect();
+        self.outline = Some(outline);
+    }
+
+    /// Make the fields the first time they are needed, from the built-in
+    /// formats and the user's own; one of theirs that is refused is said.
+    fn make_outline(&mut self) {
+        if self.outline.is_some() {
+            return;
+        }
+        let (formats, problems) = Formats::standard();
+        if let Some(first) = problems.first() {
+            let more = match problems.len() {
+                1 => String::new(),
+                n => format!(" (and {} more)", n - 1),
+            };
+            self.refuse(format!("Skipped a format: {first}{more}"));
+        }
+        self.set_outline(Outline::new(formats));
+    }
+
+    /// Read the fields again if the bytes changed, and pick the one at the
+    /// cursor if it moved; only while they are shown.
+    fn fields(&mut self) {
+        if self.side != Side::Fields {
+            return;
+        }
+        self.make_outline();
+        let cursor = self.editor.cursor();
+        if let Some(outline) = &mut self.outline {
+            outline.refresh(self.editor.doc());
+            if self.followed != Some(cursor) {
+                outline.follow(cursor);
+                self.followed = Some(cursor);
+            }
+        }
+    }
+
+    /// The rows of fields to list: at most [`FIELD_ROWS`], round the one
+    /// picked; and how many there are in all.
+    pub fn field_rows(&self) -> (Vec<FieldRow>, usize) {
+        let Some(outline) = &self.outline else {
+            return (Vec::new(), 0);
+        };
+        let rows = outline.rows();
+        let total = rows.len();
+        let at = outline
+            .picked()
+            .and_then(|p| rows.iter().position(|r| r.index == p))
+            .unwrap_or(0);
+        let start = at
+            .saturating_sub(FIELD_ROWS / 2)
+            .min(total.saturating_sub(FIELD_ROWS));
+        (
+            rows.into_iter().skip(start).take(FIELD_ROWS).collect(),
+            total,
+        )
+    }
+
+    /// The fields with bytes on screen, by their bytes, each with whether
+    /// it takes the other of two shades so neighbours tell apart; and the
+    /// bytes of the one picked.
+    pub fn field_bands(&self) -> (Vec<Band>, Option<std::ops::Range<u64>>) {
+        if self.side != Side::Fields {
+            return (Vec::new(), None);
+        }
+        let Some(outline) = &self.outline else {
+            return (Vec::new(), None);
+        };
+        let Some(tree) = outline.tree() else {
+            return (Vec::new(), None);
+        };
+        let width = self.editor.width() as u64;
+        let start = self.top * width;
+        let end = start + (self.fits as u64 + 1) * width;
+        let bands = tree
+            .within(start..end)
+            .map(|i| (tree.nodes[i].range.clone(), i % 2 == 1))
+            .collect();
+        let picked = outline.picked().and_then(|p| outline.span(p));
+        (bands, picked)
+    }
+
+    /// Select the field picked; again, the one around it.
+    fn select_field(&mut self) {
+        self.side = Side::Fields;
+        self.fields();
+        let selection = self.editor.selection();
+        let Some(outline) = &mut self.outline else {
+            return;
+        };
+        if outline.tree().is_none() {
+            let why = outline.why_none().unwrap_or("No fields").to_owned();
+            self.refuse(format!("{why}: choose a format in Fields"));
+            return;
+        }
+        let Some(index) = outline.to_select(selection.as_ref()) else {
+            self.refuse("No field here");
+            return;
+        };
+        self.select_index(index);
+    }
+
+    /// Select the bytes of the field `index` (picked already) and say so.
+    fn select_index(&mut self, index: usize) {
+        let Some(tree) = self.outline.as_ref().and_then(|o| o.tree()) else {
+            return;
+        };
+        let (range, path) = (tree.nodes[index].range.clone(), tree.path(index));
+        if range.is_empty() {
+            self.say(format!("{path}: worked out, not read from the file"));
+            return;
+        }
+        self.editor.select(range.clone());
+        self.followed = Some(self.editor.cursor());
+        let n = range.end - range.start;
+        let bytes = if n == 1 { "byte" } else { "bytes" };
+        self.say(format!("{path}: {n} {bytes} at {:#x}", range.start));
+        self.reveal();
+    }
+
+    /// Move to where the next field starts (or the previous one).
+    fn next_field(&mut self, forward: bool, extend: bool) {
+        self.side = Side::Fields;
+        self.fields();
+        let at = self.editor.cursor();
+        let Some(outline) = &self.outline else { return };
+        match outline.next_field(at, forward) {
+            Some(to) => {
+                self.editor.move_to(to, extend);
+                self.reveal();
+            }
+            None if outline.tree().is_none() => {
+                let why = outline.why_none().unwrap_or("No fields").to_owned();
+                self.refuse(format!("{why}: choose a format in Fields"));
+            }
+            None => self.refuse(if forward {
+                "No field after this one"
+            } else {
+                "No field before this one"
+            }),
+        }
+    }
+
+    /// Read the fields by `format` (an id or a `.ksy`; empty: from the file).
+    fn use_format(&mut self, format: &str) {
+        self.side = Side::Fields;
+        self.make_outline();
+        let Some(outline) = &mut self.outline else {
+            return;
+        };
+        let result = outline.use_format(format, self.editor.doc());
+        let ids: Vec<String> = outline
+            .formats()
+            .list()
+            .iter()
+            .map(|(s, _)| s.id.clone())
+            .collect();
+        match result {
+            Ok(id) => self.say(format!("Fields read as {id}")),
+            Err(why) => self.refuse(why),
+        }
+        // A .ksy opened adds a format to choose.
+        for id in ids {
+            let choice = FormatChoice(Some(id));
+            if !self.format_choices.contains(&choice) {
+                self.format_choices.push(choice);
+            }
+        }
+        self.followed = None;
+    }
+
+    /// The format the picker shows.
+    pub fn format_choice(&self) -> FormatChoice {
+        FormatChoice(
+            self.outline
+                .as_ref()
+                .and_then(|o| o.tree())
+                .map(|t| t.format.clone()),
+        )
     }
 
     pub fn palette(&self) -> Palette {
@@ -339,6 +588,10 @@ impl App {
         self.top = 0;
         let head = self.editor.doc().buffer().slice(0..magic::HEAD as u64);
         self.kind = magic::identify(&head);
+        if let Some(outline) = &mut self.outline {
+            outline.reset();
+        }
+        self.followed = None;
     }
 
     /// Whether the open document may be closed: it has no unsaved changes,
@@ -455,6 +708,7 @@ impl App {
     /// Apply `message`; return the work it leaves for the runtime.
     pub fn step(&mut self, message: Message) -> Vec<Effect> {
         let effects = self.apply(message);
+        self.fields();
         self.title_text = self.title();
         effects
     }
@@ -559,6 +813,25 @@ impl App {
                     return vec![Effect::Window(id, action)];
                 }
             }
+            Message::Side(side) => self.side = side,
+            Message::Field(index) => {
+                self.fields();
+                if let Some(outline) = &mut self.outline {
+                    outline.pick(index);
+                }
+                self.select_index(index);
+            }
+            Message::FieldToggle(index) => {
+                if let Some(outline) = &mut self.outline {
+                    outline.toggle(index);
+                }
+            }
+            Message::Format(choice) => self.use_format(choice.0.as_deref().unwrap_or("")),
+            Message::OpenFormat => {
+                if let Some(path) = self.dialogs.open_format() {
+                    self.use_format(&path.to_string_lossy());
+                }
+            }
         }
         Vec::new()
     }
@@ -644,10 +917,26 @@ impl App {
                     self.editor.toggle_mode();
                     Vec::new()
                 }
+                ('t', _) => {
+                    self.side = match self.side {
+                        Side::Inspector => Side::Fields,
+                        Side::Fields => Side::Inspector,
+                    };
+                    Vec::new()
+                }
+                ('e', _) => {
+                    self.select_field();
+                    Vec::new()
+                }
                 _ => Vec::new(),
             };
         }
         self.status = None;
+        if alt && matches!(key, Key::Up | Key::Down) {
+            self.next_field(key == Key::Down, shift);
+            return Vec::new();
+        }
+        let e = &mut self.editor;
         let page = self.fits.max(2) as i64 - 1;
         match key {
             Key::Left => e.move_by(-1, shift),

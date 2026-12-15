@@ -556,6 +556,13 @@ fn every_state_of_the_grid_draws() {
     long.send(Message::Grid(GridEvent::Fits(30)));
     long.send(Message::Grid(GridEvent::ScrollTo(3000)));
     draw(&long, "scrolled");
+    // The fields: bands, the picked field, a problem; and no format at all.
+    let mut fields = Session::with_fields("a.gz", &[0x1f, 0x8b, 8, 0, 1]);
+    fields.send(Message::Side(seize_gui::app::Side::Fields));
+    draw(&fields, "fields, one cut short");
+    let mut none = Session::with_fields("a.bin", b"no format fits this");
+    none.send(Message::Side(seize_gui::app::Side::Fields));
+    draw(&none, "no format");
     // The empty state, and a status line that is a refusal.
     let mut blank = Session::new();
     blank.key(Press::command('z'));
@@ -615,4 +622,69 @@ fn copying_a_whole_large_file_is_refused_with_a_reason() {
         limit as u64 + 1,
         "nothing was cut"
     );
+}
+
+// Fields.
+
+fn alt(key: Key) -> Press {
+    Press {
+        alt: true,
+        ..Press::key(key)
+    }
+}
+
+#[test]
+fn fields_with_no_format_say_so_and_refuse_with_why() {
+    let mut s = Session::with_fields("a.bin", b"plain text");
+    s.key(cmd(Key::Char('t')));
+    let why = s.app.outline.as_ref().unwrap().why_none();
+    assert_eq!(why, Some("No format fits this file"));
+    s.key(alt(Key::Down));
+    assert_eq!(
+        s.app.refusal(),
+        Some("No format fits this file: choose a format in Fields")
+    );
+    assert_eq!(s.app.editor.cursor(), 0);
+    s.key(cmd(Key::Char('e')));
+    assert_eq!(
+        s.app.refusal(),
+        Some("No format fits this file: choose a format in Fields")
+    );
+    assert_eq!(s.app.editor.selection(), None);
+    // Choosing a .ksy and cancelling changes nothing.
+    s.dialogs.cancel();
+    s.send(Message::OpenFormat);
+    assert!(s.app.outline.as_ref().unwrap().tree().is_none());
+    // A .ksy that is not one says why.
+    let bad = s.file("bad.ksy", b"meta: {id: x}\nseq: [{id: a, type: u3}]");
+    s.dialogs.path(&bad);
+    s.send(Message::OpenFormat);
+    let said = s.app.refusal().unwrap_or_default().to_string();
+    assert!(
+        said.ends_with("seq[0].type: 'u3' is not a size Kaitai has"),
+        "{said}"
+    );
+}
+
+#[test]
+fn fields_at_the_ends_of_the_file() {
+    let mut s = Session::with_fields("a.gz", &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3]);
+    s.key(alt(Key::Up));
+    assert_eq!(s.app.refusal(), Some("No field before this one"));
+    s.send(Message::GotoInput("9".into()));
+    s.send(Message::GotoSubmit);
+    s.key(alt(Key::Down));
+    assert_eq!(s.app.refusal(), Some("No field after this one"));
+    // An empty file, its format named: why nothing could be read.
+    let mut empty = Session::with_fields("empty", &[]);
+    empty.send(Message::Format(seize_gui::app::FormatChoice(Some(
+        "gzip".into(),
+    ))));
+    let tree = empty.app.outline.as_ref().unwrap().tree().unwrap();
+    let problem = tree
+        .problems()
+        .next()
+        .map(|i| tree.nodes[i].problem.clone());
+    assert_eq!(problem, Some(Some("needs 2 bytes, but only 0 left".into())));
+    empty.view();
 }

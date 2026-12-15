@@ -22,6 +22,13 @@ impl Dialogs for NativeDialogs {
             .save_file()
     }
 
+    fn open_format(&self) -> Option<PathBuf> {
+        rfd::FileDialog::new()
+            .set_title("Open a Kaitai Struct format")
+            .add_filter("Kaitai Struct format", &["ksy"])
+            .pick_file()
+    }
+
     fn unsaved(&self, name: &str) -> Unsaved {
         let answer = rfd::MessageDialog::new()
             .set_title("Unsaved changes")
