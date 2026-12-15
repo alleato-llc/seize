@@ -1,0 +1,26 @@
+# seize: a no-frills hex editor. One core (seize-core) behind three
+# frontends: the `seize` command line (which hosts the terminal editor as
+# `seize tui`) and the `seize-gui` window.
+[workspace]
+resolver = "2"
+members = ["crates/seize-core", "crates/seize-tui", "crates/seize-cli", "crates/seize-gui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+seize-core = { path = "crates/seize-core" }
+seize-tui = { path = "crates/seize-tui" }
+tempfile = "3"
+
+# Searching and saving a large file unoptimized is slow enough to make the
+# tests drag; keep our own crates at opt-level 0 for fast rebuilds and
+# optimize every dependency.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = true
+codegen-units = 1

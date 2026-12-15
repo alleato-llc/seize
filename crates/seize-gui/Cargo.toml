@@ -1,0 +1,26 @@
+[package]
+name = "seize-gui"
+description = "The seize hex editor's window."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "seize-gui"
+path = "src/main.rs"
+
+[dependencies]
+seize-core = { workspace = true }
+# The house component kit and theming (sibling repo). iced is re-exported as
+# rime::iced; depending on it directly as well is for the application entry
+# point, and cargo unifies the two to one 0.14.x.
+# `native`: the macOS window chrome and Dock icon; `app-icon`: the icon
+# drawn from assets/icon.svg.
+rime = { path = "../../../rime/rime", features = ["native", "app-icon"] }
+iced = { version = "0.14", features = ["advanced", "image-without-codecs"] }
+# Native Open/Save dialogs and the unsaved-changes question; iced has none.
+rfd = "0.15"
+
+[dev-dependencies]
+rime = { path = "../../../rime/rime", features = ["native", "app-icon", "testing"] }
+tempfile = { workspace = true }

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- seize: sixteen cells, one byte per cell, the cursor on one. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#262b3a"/>
+      <stop offset="1" stop-color="#151821"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="64" height="64" rx="14" fill="url(#bg)"/>
+  <g fill="#3a4158">
+    <rect x="10" y="10" width="9" height="9" rx="2"/>
+    <rect x="22" y="10" width="9" height="9" rx="2"/>
+    <rect x="34" y="10" width="9" height="9" rx="2" fill="#5ab0f0"/>
+    <rect x="46" y="10" width="9" height="9" rx="2"/>
+    <rect x="10" y="22" width="9" height="9" rx="2" fill="#5ab0f0"/>
+    <rect x="22" y="22" width="9" height="9" rx="2"/>
+    <rect x="34" y="22" width="9" height="9" rx="2"/>
+    <rect x="46" y="22" width="9" height="9" rx="2" fill="#e8b04a"/>
+    <rect x="10" y="34" width="9" height="9" rx="2"/>
+    <rect x="22" y="34" width="9" height="9" rx="2" fill="#7cc46a"/>
+    <rect x="34" y="34" width="9" height="9" rx="2"/>
+    <rect x="46" y="34" width="9" height="9" rx="2"/>
+    <rect x="10" y="46" width="9" height="9" rx="2"/>
+    <rect x="22" y="46" width="9" height="9" rx="2"/>
+    <rect x="34" y="46" width="9" height="9" rx="2" fill="#5ab0f0"/>
+    <rect x="46" y="46" width="9" height="9" rx="2"/>
+  </g>
+  <rect x="32" y="32" width="13" height="13" rx="3" fill="none" stroke="#ffffff" stroke-width="2"/>
+</svg>

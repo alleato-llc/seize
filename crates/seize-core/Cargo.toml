@@ -1,0 +1,20 @@
+[package]
+name = "seize-core"
+description = "The seize hex editor's core: a piece table over a mapped file, search, the data inspector and every editing rule."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# The file is mapped, never read whole: a 4 GB file opens at once.
+memmap2 = "0.9"
+# Fast substring search for patterns without wildcards.
+memchr = "2"
+# Saves are atomic: a temporary beside the file, renamed over it.
+tempfile = { workspace = true }
+base64 = "0.22"
+thiserror = "2"
+
+[dev-dependencies]
+# The piece table checked against a plain Vec under random edits.
+proptest = "1"
