@@ -12,6 +12,7 @@
 //! - [`magic`]: the file's kind from its signature.
 //! - [`diff`]: where two files differ.
 //! - [`viewport`]: which rows are on screen, kept round the cursor.
+//! - [`structure`]: a file's fields, from a Kaitai Struct `.ksy` format.
 
 // The one `unsafe` is mapping the file, in `buffer`.
 #![deny(unsafe_code)]
@@ -26,6 +27,7 @@ pub mod expr;
 pub mod inspect;
 pub mod magic;
 pub mod search;
+pub mod structure;
 pub mod viewport;
 
 pub use buffer::Buffer;

@@ -20,7 +20,14 @@ is arranged and what must stay true.
   Python, base64, text), `dump` (rows as text, `Class` for colour,
   `offset_digits`), `magic` (kind from signature), `diff` (positional runs),
   `viewport` (`Viewport`: the rows on screen kept round the cursor; the
-  window and the terminal both use it).
+  window and the terminal both use it), `structure` (a file's fields from
+  a Kaitai Struct `.ksy`, interpreted, not compiled: `ksy` loads and
+  checks it into a `Spec`, `kexpr` is Kaitai's expression language,
+  `parse` walks a `Spec` over a `Buffer` into a `Tree` within `Limits`,
+  `tree` answers the field at an offset and the fields on screen;
+  `detect` picks a format by signature, then extension). What Kaitai has
+  and seize does not handle yet is a `problem` on the field it affects,
+  never a refusal of the whole file.
 - `crates/seize-tui`: the terminal editor, started as `seize tui [FILE]`.
   `App` is plain state (`handle_key`, `handle_paste` in; `ui::render`
   draws it); `run` is the terminal loop, which also sends copies to the
@@ -56,7 +63,10 @@ Sibling path dependency: `../rime/rime`.
   the whole buffer except saving, searching and diffing, which go through
   it in windows (`chunks`, 1 MiB windows). The GUI reads only the rows on
   screen (`App::rows`), and highlights matches only within them. A test
-  opens 10 MiB and checks that 41 rows are read for 40 that fit.
+  opens 10 MiB and checks that 41 rows are read for 40 that fit. A
+  structure parse is bounded by `structure::Limits` (fields made, nesting,
+  how far a terminator is looked for) whatever the format says, and keeps
+  raw bytes as a range and a few bytes to show.
 - **Frontends decide nothing.** What a key does, what a selection covers,
   what Overwrite allows, how a paste is read: `Editor`. Validation of
   patterns and offsets: `search`, `expr`. The GUI maps input to `Editor`

@@ -482,3 +482,368 @@ fn copying_more_than_the_clipboard_takes_is_refused_and_cut_removes_nothing() {
     assert!(!e.doc().can_undo());
 }
 
+// Structure: .ksy files refused with a reason, and parses at their limits.
+
+mod structure {
+    use seize_core::structure::{load, parse, parse_with, Limits, Tree, Value};
+    use seize_core::Buffer;
+
+    fn refused(ksy: &str) -> String {
+        load(ksy).expect_err("should be refused").to_string()
+    }
+
+    fn tree(ksy: &str, bytes: &[u8]) -> Tree {
+        let spec = load(ksy).unwrap_or_else(|e| panic!("{e}"));
+        parse(&spec, &Buffer::from_bytes(bytes.to_vec()))
+    }
+
+    fn one(fields: &str) -> String {
+        format!("meta: {{id: t, endian: le}}\nseq:\n{fields}")
+    }
+
+    fn value(t: &Tree, path: &str) -> Value {
+        t.nodes[t.find(path).unwrap_or_else(|| panic!("no {path}"))]
+            .value
+            .clone()
+    }
+
+    fn problem(t: &Tree, path: &str) -> String {
+        let node = &t.nodes[t.find(path).unwrap_or_else(|| panic!("no {path}"))];
+        node.problem.clone().unwrap_or_default()
+    }
+
+    #[test]
+    fn ksy_files_that_are_refused() {
+        let cases = [
+            ("", "the file is empty"),
+            ("[1, 2]", "a .ksy is a map of keys"),
+            ("meta: {id: x\n", "not YAML"),
+            ("seq: []", "meta: a format needs meta with an id"),
+            ("meta: {id: Bad}", "meta.id: 'Bad' is not an id"),
+            ("meta: {id: x}\nfrobnicate: 1", "frobnicate: is not a key"),
+            (
+                &one("  - {id: a, type: u3}"),
+                "seq[0].type: 'u3' is not a size",
+            ),
+            (
+                &one("  - {id: a, type: b0}"),
+                "seq[0].type: 'b0' is not a size",
+            ),
+            (
+                &one("  - {id: a, type: u4, size: 4}"),
+                "seq[0]: a number has its own size",
+            ),
+            (
+                &one("  - {id: a, size: 2, size-eos: true}"),
+                "cannot both be given",
+            ),
+            (
+                &one("  - {id: a, type: str, encoding: ASCII}"),
+                "a str needs size",
+            ),
+            (&one("  - {id: a}"), "raw bytes need size"),
+            (
+                &one("  - {id: a, type: u1, contents: [1]}"),
+                "contents cannot have a type",
+            ),
+            (
+                &one("  - {id: a, size: 1, terminator: 256}"),
+                "256 is not a byte",
+            ),
+            (&one("  - {id: a, contents: [-1]}"), "-1 is not a byte"),
+            (
+                &one("  - {id: a, type: u1, repeat: forever}"),
+                "'forever' is not expr, eos or until",
+            ),
+            (
+                &one("  - {id: a, type: u1, repeat: expr}"),
+                "repeat: expr needs repeat-expr",
+            ),
+            (
+                &one("  - {id: a, size: 'len +'}"),
+                "seq[0].size: 'len +': the expression ends too soon",
+            ),
+            (&one("  - {id: a, process: zlib}"), "raw bytes need size"),
+            (&one("  - {id: a, size-eos: yes}"), "expected true or false"),
+            (
+                "meta: {id: x, endian: middle}",
+                "meta.endian: 'middle' is not le or be",
+            ),
+            (
+                "meta: {id: x}\nenums: {e: {one: a}}",
+                "enums.e: 'one' is not a number",
+            ),
+        ];
+        for (ksy, expected) in cases {
+            let message = refused(ksy);
+            assert!(
+                message.contains(expected),
+                "{ksy:?}: {message:?} lacks {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_file_reads_nothing_and_says_why() {
+        let t = tree(&one("  - {id: a, type: u2}"), b"");
+        assert_eq!(problem(&t, "a"), "needs 2 bytes, but only 0 left");
+        assert_eq!(t.nodes[t.find("a").unwrap()].range, 0..0);
+        // A format of no fields reads an empty file whole.
+        let t = tree("meta: {id: t}", b"");
+        assert_eq!(t.nodes.len(), 1);
+        assert_eq!(t.problems().count(), 0);
+    }
+
+    #[test]
+    fn a_file_that_ends_on_its_last_field_has_no_problems() {
+        let t = tree(
+            &one("  - {id: a, type: u4}\n  - {id: rest, size-eos: true}"),
+            &[1, 0, 0, 0],
+        );
+        assert_eq!(t.problems().count(), 0);
+        assert_eq!(
+            value(&t, "rest"),
+            Value::Bytes {
+                at: Some(4),
+                len: 0,
+                head: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn the_ends_of_each_number_range() {
+        let ksy = one(
+            "  - {id: u8max, type: u8}\n  - {id: s8min, type: s8}\n  - {id: s1min, type: s1}\n  - {id: s2be, type: s2be}\n  - {id: b64, type: b64}\n  - {id: f, type: f4}\n",
+        );
+        let mut b = vec![0xff; 8];
+        b.extend_from_slice(&i64::MIN.to_le_bytes());
+        b.push(0x80);
+        b.extend_from_slice(&[0xff, 0xfe]);
+        b.extend_from_slice(&[0xff; 8]);
+        b.extend_from_slice(&1.5f32.to_le_bytes());
+        let t = tree(&ksy, &b);
+        assert_eq!(t.problems().count(), 0);
+        assert_eq!(value(&t, "u8max"), Value::Int(u64::MAX as i128));
+        assert_eq!(value(&t, "s8min"), Value::Int(i64::MIN as i128));
+        assert_eq!(value(&t, "s1min"), Value::Int(-128));
+        assert_eq!(value(&t, "s2be"), Value::Int(-2));
+        assert_eq!(value(&t, "b64"), Value::Int(u64::MAX as i128));
+        assert_eq!(value(&t, "f"), Value::Float(1.5));
+        assert_eq!(
+            t.show(t.find("u8max").unwrap()),
+            "18446744073709551615 (0xffffffffffffffff)"
+        );
+    }
+
+    #[test]
+    fn bits_at_the_very_end_and_past_it() {
+        let t = tree(
+            &one("  - {id: a, type: b7}\n  - {id: last, type: b1}\n  - {id: over, type: b1}"),
+            &[1],
+        );
+        assert_eq!(value(&t, "last"), Value::Bool(true));
+        assert_eq!(problem(&t, "over"), "needs 1 bit, but only 0 left");
+    }
+
+    #[test]
+    fn a_runaway_repeat_stops_at_the_field_limit() {
+        let ten_mib = vec![0u8; 10 << 20];
+        let spec = load(&one("  - {id: bytes, type: u1, repeat: eos}")).unwrap();
+        let limits = Limits {
+            fields: 1000,
+            ..Limits::default()
+        };
+        let t = parse_with(&spec, &Buffer::from_bytes(ten_mib), limits);
+        assert_eq!(t.nodes.len(), 1000);
+        assert_eq!(t.stopped.as_deref(), Some("stopped after 1000 fields"));
+        // The array still says how far it got.
+        assert_eq!(value(&t, "bytes"), Value::Array(998));
+    }
+
+    #[test]
+    fn a_repeat_that_never_moves_is_stopped() {
+        let t = tree(&one("  - {id: none, size: 0, repeat: eos}"), &[1, 2]);
+        assert_eq!(
+            problem(&t, "none"),
+            "an item read nothing, so repeating would never end"
+        );
+        let spec = load(&one(
+            "  - {id: none, size: 0, repeat: until, repeat-until: 'false'}",
+        ))
+        .unwrap();
+        let limits = Limits {
+            fields: 50,
+            ..Limits::default()
+        };
+        let t = parse_with(&spec, &Buffer::from_bytes(vec![1]), limits);
+        assert_eq!(t.stopped.as_deref(), Some("stopped after 50 fields"));
+    }
+
+    #[test]
+    fn a_type_inside_itself_stops_at_the_depth_limit() {
+        let ksy = "meta: {id: t}\nseq: [{id: n, type: node}]\ntypes:\n  node:\n    seq: [{id: next, type: node}]\n";
+        let t = tree(ksy, &[]);
+        let deepest = t.problems().next().unwrap();
+        assert_eq!(
+            t.nodes[deepest].problem.as_deref(),
+            Some("nested more than 64 deep")
+        );
+    }
+
+    #[test]
+    fn a_value_that_depends_on_itself_says_so() {
+        let ksy = "meta: {id: t}\ninstances:\n  a: {value: b + 1}\n  b: {value: a + 1}\n";
+        let t = tree(ksy, &[]);
+        assert_eq!(problem(&t, "a"), "'a' depends on itself");
+    }
+
+    #[test]
+    fn terminators_looked_for_within_the_limit() {
+        let spec = load(&one("  - {id: s, type: strz, encoding: UTF-8}")).unwrap();
+        let limits = Limits {
+            scan: 16,
+            ..Limits::default()
+        };
+        let t = parse_with(&spec, &Buffer::from_bytes(vec![b'a'; 100]), limits);
+        assert_eq!(problem(&t, "s"), "no terminator 0x00 in the first 16 bytes");
+        let t = tree(&one("  - {id: s, type: strz, encoding: UTF-8}"), b"abc");
+        assert_eq!(problem(&t, "s"), "no terminator 0x00 before the end");
+        let t = tree(
+            &one("  - {id: s, type: strz, encoding: UTF-8, eos-error: false}"),
+            b"abc",
+        );
+        assert_eq!(
+            value(&t, "s"),
+            Value::Str {
+                text: "abc".into(),
+                whole: true
+            }
+        );
+        let t = tree(
+            &one(
+                "  - {id: s, type: str, size: 6, terminator: 0, pad-right: 0x20, encoding: ASCII}",
+            ),
+            b"ab\0c  ",
+        );
+        assert_eq!(
+            value(&t, "s"),
+            Value::Str {
+                text: "ab".into(),
+                whole: true
+            }
+        );
+    }
+
+    #[test]
+    fn bad_values_in_expressions_are_reported_on_the_field() {
+        let cases = [
+            (
+                "  - {id: n, type: s1}\n  - {id: a, size: n}",
+                vec![0xff],
+                "a",
+                "size is -1: a size cannot be negative",
+            ),
+            (
+                "  - {id: n, type: u1}\n  - {id: a, size: 4 / n}",
+                vec![0],
+                "a",
+                "size: division by zero",
+            ),
+            (
+                "  - {id: a, type: u1, if: 1}",
+                vec![0],
+                "a",
+                "if: needs true or false, not a number",
+            ),
+            (
+                "  - {id: a, size: missing}",
+                vec![0],
+                "a",
+                "size: there is no field 'missing'",
+            ),
+            (
+                "  - {id: a, size: later}\n  - {id: later, type: u1}",
+                vec![0],
+                "a",
+                "size: 'later' was not read: its if was false, or it comes later",
+            ),
+            (
+                "  - {id: a, type: u1, repeat: expr, repeat-expr: -1}",
+                vec![0],
+                "a",
+                "repeat-expr is -1: a count cannot be negative",
+            ),
+            (
+                "  - {id: a, type: u1, enum: nowhere}",
+                vec![0],
+                "a",
+                "there is no enum 'nowhere'",
+            ),
+            (
+                "  - {id: a, type: {switch-on: 1, cases: {2: u1}}}",
+                vec![0],
+                "a",
+                "nothing says how long it is: no case of the switch matched, and it has no size",
+            ),
+            (
+                "  - {id: a, type: u1, valid: {any-of: [1, 2]}}",
+                vec![0],
+                "a",
+                "not valid: not one of the values allowed",
+            ),
+            (
+                "  - {id: a, type: u1, valid: {min: 1}}",
+                vec![0],
+                "a",
+                "not valid: below the least allowed, 1",
+            ),
+        ];
+        for (fields, bytes, path, expected) in cases {
+            let t = tree(&one(fields), &bytes);
+            assert_eq!(problem(&t, path), expected, "{fields}");
+        }
+    }
+
+    #[test]
+    fn what_is_not_supported_yet_is_shown_raw_with_why() {
+        // A type with params, given a size: shown raw, and reading goes on.
+        let ksy =
+            "meta: {id: t}\nseq:\n  - {id: a, type: blob(2), size: 2}\n  - {id: b, type: u1}\n";
+        let t = tree(ksy, &[1, 2, 3]);
+        assert_eq!(problem(&t, "a"), "types with params are not supported yet");
+        assert_eq!(value(&t, "b"), Value::Int(3));
+        // A type from an import.
+        let ksy = "meta: {id: t, imports: [common]}\nseq:\n  - {id: a, type: vlq, size: 1}\n";
+        let t = tree(ksy, &[1]);
+        assert!(problem(&t, "a").contains("import"), "{}", problem(&t, "a"));
+        // process: the bytes as they are.
+        let t = tree(&one("  - {id: a, size: 2, process: zlib}"), &[1, 2]);
+        assert_eq!(
+            problem(&t, "a"),
+            "not decoded: process 'zlib' is not supported yet"
+        );
+        // pos instances.
+        let ksy = "meta: {id: t}\ninstances:\n  far: {pos: 10, type: u1}\n";
+        let t = tree(ksy, &[]);
+        assert!(problem(&t, "far").contains("not supported yet"));
+        // An endianness that switches, and none at all.
+        let t = tree(
+            "meta: {id: t, endian: {switch-on: 1, cases: {1: le}}}\nseq: [{id: a, type: u2}]",
+            &[0, 0],
+        );
+        assert!(problem(&t, "a").contains("switches"));
+        let t = tree("meta: {id: t}\nseq: [{id: a, type: u2}]", &[0, 0]);
+        assert!(problem(&t, "a").contains("needs a byte order"));
+        // An encoding seize does not know: shown as bytes.
+        let t = tree(
+            &one("  - {id: a, type: str, size: 2, encoding: EBCDIC}"),
+            &[0xc1, 0xc2],
+        );
+        assert_eq!(
+            problem(&t, "a"),
+            "the encoding EBCDIC is not supported yet; shown as bytes"
+        );
+        assert!(matches!(value(&t, "a"), Value::Bytes { len: 2, .. }));
+    }
+}

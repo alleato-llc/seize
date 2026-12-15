@@ -1,0 +1,82 @@
+//! A file's structure, from a Kaitai Struct format (`.ksy`): named fields
+//! over its bytes.
+//!
+//! - [`ksy`]: a `.ksy` read and checked into a [`Spec`].
+//! - [`kexpr`]: Kaitai's expression language.
+//! - [`parse`](mod@parse): a [`Spec`] walked over a [`Buffer`] into a [`Tree`],
+//!   within [`Limits`].
+//! - [`tree`]: the fields, and the field at an offset or on screen.
+//!
+//! seize interprets the `.ksy` itself rather than compiling it. What it
+//! does not handle yet (instances read from a position, params, imports,
+//! process, a byte order that switches) is reported on the field it
+//! affects, and the rest of the file is still read.
+
+pub mod kexpr;
+pub mod ksy;
+pub mod parse;
+pub mod tree;
+
+pub use ksy::{load, KsyError, Spec};
+pub use parse::{parse, parse_with, Limits};
+pub use tree::{Node, Tree, Value};
+
+use ksy::{Repeat, TypeRef, TypeSpec};
+
+use crate::Buffer;
+
+/// The bytes a file in `spec`'s format starts with: the `contents` of its
+/// first field, following a first field of a type of its own inwards.
+pub fn signature(spec: &Spec) -> Option<&[u8]> {
+    let mut t: &TypeSpec = &spec.root;
+    let mut path: Vec<&TypeSpec> = vec![t];
+    for _ in 0..8 {
+        let first = t.seq.first()?;
+        if first.cond.is_some() || first.repeat != Repeat::No {
+            return None;
+        }
+        if let Some(contents) = &first.contents {
+            return Some(contents);
+        }
+        let TypeRef::User(name) = &first.ty else {
+            return None;
+        };
+        // The type as seen from here: this type's own, then outwards.
+        let parts: Vec<&str> = name.split("::").collect();
+        let found = path.iter().rev().find_map(|scope| {
+            let mut t = *scope;
+            for part in &parts {
+                t = t.get_type(part)?;
+            }
+            Some(t)
+        })?;
+        t = found;
+        path.push(t);
+    }
+    None
+}
+
+/// The format among `specs` that `buffer` is in: the one with the longest
+/// [`signature`] the file starts with; failing that, one without a
+/// signature whose extensions include `extension`.
+pub fn detect<'s>(specs: &'s [Spec], buffer: &Buffer, extension: Option<&str>) -> Option<&'s Spec> {
+    let longest = specs
+        .iter()
+        .filter_map(|s| signature(s).map(<[u8]>::len))
+        .max()
+        .unwrap_or(0);
+    let head = buffer.slice(0..longest as u64);
+    let by_signature = specs
+        .iter()
+        .filter_map(|s| signature(s).map(|sig| (s, sig)))
+        .filter(|(_, sig)| !sig.is_empty() && head.starts_with(sig))
+        .max_by_key(|(_, sig)| sig.len())
+        .map(|(s, _)| s);
+    if by_signature.is_some() {
+        return by_signature;
+    }
+    let extension = extension?.to_lowercase();
+    specs
+        .iter()
+        .find(|s| signature(s).is_none() && s.extensions.contains(&extension))
+}
