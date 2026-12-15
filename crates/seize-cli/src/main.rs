@@ -399,9 +399,14 @@ fn print_tree(
     digits: usize,
 ) -> io::Result<()> {
     let node = &tree.nodes[index];
+    // A field read from decoded bytes has no offset in the file: `+` and
+    // where it is in those bytes.
+    let offset = match node.decoded {
+        Some(_) => format!("{:>digits$}", format!("+{:x}", node.range.start)),
+        None => format!("{:0digits$x}", node.range.start),
+    };
     let mut line = format!(
-        "{:0digits$x}  {:>8}  {}{}: {}",
-        node.range.start,
+        "{offset}  {:>8}  {}{}: {}",
         size_text(tree, index),
         "  ".repeat(level),
         node.name,
@@ -439,6 +444,9 @@ fn node_json(tree: &Tree, index: usize, depth: Option<usize>) -> serde_json::Val
     });
     if let Some(bits) = &node.bits {
         o["bits"] = json!([bits.start, bits.end]);
+    }
+    if let Some(owner) = node.decoded {
+        o["decoded_from"] = json!(tree.path(owner));
     }
     let number = |n: i128| match (i64::try_from(n), u64::try_from(n)) {
         (Ok(n), _) => json!(n),

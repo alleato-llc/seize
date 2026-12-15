@@ -314,6 +314,52 @@ fn picked(s: &Session) -> String {
 }
 
 #[test]
+fn a_big_tree_is_read_again_once_typing_pauses() {
+    use seize_core::structure::{Formats, PAUSE};
+    use std::time::Instant;
+    let ksy = tempfile::tempdir().unwrap();
+    let path = ksy.path().join("many.ksy");
+    std::fs::write(
+        &path,
+        "meta: {id: many}\nseq: [{id: b, type: u1, repeat: eos}]\n",
+    )
+    .unwrap();
+    let mut formats = Formats::new();
+    formats.load_file(&path).unwrap();
+    let mut s = Session::with_formats(formats, "data", &[0; 6000]);
+    s.send(Message::Side(Side::Fields));
+    s.send(Message::Format(FormatChoice(Some("many".into()))));
+    let first = |s: &Session| {
+        let tree = s.app.outline.as_ref().unwrap().tree().unwrap();
+        tree.show(tree.find("b[0]").unwrap())
+    };
+    assert_eq!(first(&s), "0");
+    s.type_text("ff");
+    assert_eq!(first(&s), "0", "6000 fields: held back while typing");
+    assert!(s.app.fields_due(Instant::now()).is_some());
+    s.send(Message::Tick(Instant::now()));
+    assert_eq!(first(&s), "0", "too soon");
+    s.send(Message::Tick(Instant::now() + PAUSE));
+    assert_eq!(first(&s), "255 (0xff)");
+    assert_eq!(s.app.fields_due(Instant::now()), None);
+    // A click on a field reads them first.
+    s.send(Message::GotoInput("0".into()));
+    s.send(Message::GotoSubmit);
+    s.type_text("01");
+    let index = s
+        .app
+        .outline
+        .as_ref()
+        .unwrap()
+        .tree()
+        .unwrap()
+        .find("b[0]")
+        .unwrap();
+    s.send(Message::Field(index));
+    assert_eq!(first(&s), "1");
+}
+
+#[test]
 fn the_fields_follow_the_cursor_and_select_on_a_click() {
     let mut s = Session::with_fields("image.png", &png());
     s.send(Message::Side(Side::Fields));

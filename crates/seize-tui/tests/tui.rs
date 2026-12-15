@@ -259,7 +259,7 @@ fn the_fields_follow_the_cursor() {
     s.app.editor.move_to(3, false);
     s.press(KeyCode::Esc);
     assert!(s.shows("\u{25be} flags"));
-    assert!(s.shows("1 bits at 0x3.7"), "the last of flags' bits");
+    assert!(s.shows("1 bit at 0x3.7"), "the last of flags' bits");
     s.ctrl('t');
     assert!(s.shows("Inspector (LE)"));
 }
@@ -285,10 +285,10 @@ fn alt_arrows_go_field_to_field_and_ctrl_l_selects_one() {
     s.ctrl('l');
     assert_eq!(s.app.editor.selection(), Some(3..4));
     s.ctrl('l');
-    assert!(s.shows("flags: 1 bytes at 0x3"), "{:#?}", s.screen(120, 30));
+    assert!(s.shows("flags: 1 byte at 0x3"), "{:#?}", s.screen(120, 30));
     // Pressed on, it keeps widening, never back.
     s.ctrl('l');
-    assert!(s.shows("flags: 1 bytes at 0x3"));
+    assert!(s.shows("flags: 1 byte at 0x3"));
     // A copy of the selected field copies its bytes.
     s.app.editor.move_to(4, false);
     s.press(KeyCode::Esc);
@@ -308,6 +308,40 @@ fn an_edit_reads_the_fields_again() {
     assert!(s.shows("os = ntfs (11)"), "read again after the edit");
     s.ctrl('z');
     assert!(s.shows("os = unix (3)"), "undo reads them again too");
+}
+
+#[test]
+fn a_big_tree_is_read_again_once_typing_pauses() {
+    use seize_core::structure::{Formats, PAUSE};
+    use std::time::Instant;
+    let ksy = tempfile::tempdir().unwrap();
+    let path = ksy.path().join("many.ksy");
+    std::fs::write(
+        &path,
+        "meta: {id: many}\nseq: [{id: b, type: u1, repeat: eos}]\n",
+    )
+    .unwrap();
+    let mut formats = Formats::new();
+    formats.load_file(&path).unwrap();
+    let mut s = Session::with_formats(formats, "data", &[0; 6000]);
+    s.ctrl('t');
+    s.ctrl('d');
+    s.answer("many");
+    assert!(s.shows("[0] = 0"));
+    assert_eq!(s.app.fields_due(Instant::now()), None);
+    s.type_text("ff");
+    assert!(s.shows("[0] = 0"), "6000 fields: held back while typing");
+    assert!(s.app.fields_due(Instant::now()).is_some());
+    s.app.tick(Instant::now() + PAUSE);
+    assert!(s.shows("[0] = 255 (0xff)"), "{:#?}", s.screen(120, 30));
+    assert_eq!(s.app.fields_due(Instant::now()), None);
+    // Selecting a field reads them first.
+    s.app.editor.move_to(0, false);
+    s.type_text("01");
+    s.app.editor.move_to(0, false);
+    s.press(KeyCode::Esc);
+    s.ctrl('l');
+    assert!(s.shows("[0] = 1"));
 }
 
 #[test]

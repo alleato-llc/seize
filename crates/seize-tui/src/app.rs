@@ -8,6 +8,7 @@
 //! bottom line.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use seize_core::copy::Style;
@@ -199,6 +200,7 @@ impl App {
             return;
         }
         self.paste(text);
+        self.fields_when_idle(Instant::now());
     }
 
     fn paste(&mut self, text: &str) {
@@ -214,19 +216,42 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.key(key);
-        self.fields();
+        self.fields_when_idle(Instant::now());
+    }
+
+    /// How long from `now` until fields held back while typing goes on
+    /// are read again; none when nothing is held back.
+    pub fn fields_due(&self, now: Instant) -> Option<Duration> {
+        self.outline.as_ref()?.due(now)
+    }
+
+    /// Time has passed with no key: read the fields if they are due.
+    pub fn tick(&mut self, now: Instant) {
+        self.fields_when_idle(now);
     }
 
     /// Read the fields again if the bytes changed, and pick the one at the
     /// cursor; only while they are shown.
     fn fields(&mut self) {
+        self.fields_at(None);
+    }
+
+    /// As after an edit: a big tree waits for typing to pause.
+    fn fields_when_idle(&mut self, now: Instant) {
+        self.fields_at(Some(now));
+    }
+
+    fn fields_at(&mut self, idle: Option<Instant>) {
         if self.side != Side::Fields {
             return;
         }
         self.make_outline();
         let cursor = self.editor.cursor();
         if let Some(outline) = &mut self.outline {
-            outline.refresh(self.editor.doc());
+            match idle {
+                Some(now) => outline.refresh_when_idle(self.editor.doc(), now),
+                None => outline.refresh(self.editor.doc()),
+            };
             if self.followed != Some(cursor) {
                 outline.follow(cursor);
                 self.followed = Some(cursor);
@@ -451,14 +476,11 @@ impl App {
             return;
         };
         let Some(tree) = outline.tree() else { return };
-        let (range, path) = (tree.nodes[index].range.clone(), tree.path(index));
-        self.editor.select(range.clone());
+        let (range, path) = (tree.place(index), tree.path(index));
+        let place = tree.place_text(index);
+        self.editor.select(range);
         self.followed = Some(self.editor.cursor());
-        self.say(format!(
-            "{path}: {} bytes at {:#x}",
-            range.end - range.start,
-            range.start
-        ));
+        self.say(format!("{path}: {place}"));
         self.reveal();
     }
 

@@ -1,0 +1,22 @@
+# Kaitai's tests seize does not pass, and why. One a line: `name: why`.
+
+# Processors and types written in the target language for Kaitai's
+# compiled parsers: an interpreter has no code to run. The field is shown
+# raw, with a problem saying so.
+process_custom: a custom processor
+process_custom_no_args: a custom processor
+process_repeat_usertype_dynarg_custom: a custom processor
+process_term_struct: a custom processor
+opaque_external_type: an opaque type (ks-opaque-types)
+type_ternary_opaque: an opaque type (ks-opaque-types)
+
+# Text in Shift_JIS: shown as bytes, with a problem saying so.
+str_encodings: Shift_JIS
+str_encodings_default: Shift_JIS
+expr_str_encodings: Shift_JIS
+
+# Not in seize's interpreter yet.
+expr_fstring_0: f-strings (f"...")
+type_ternary_2nd_falsy: null as a value inside an expression
+nested_types_import: _parent of an imported format's own type is null
+debug_array_user_current_excluded: arrays as debug mode leaves them

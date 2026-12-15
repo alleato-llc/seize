@@ -213,8 +213,77 @@ pub struct Attr {
     pub eos_error: bool,
     pub pad_right: Option<u8>,
     pub valid: Option<Valid>,
-    /// `process:`: not handled yet; the bytes are shown as they are.
-    pub process: Option<String>,
+    /// `process:`: how the bytes are decoded before they are read.
+    pub process: Option<Process>,
+    /// `parent:`: the struct a type read here takes as its `_parent`.
+    pub parent: Option<Expr>,
+}
+
+/// What `process:` names: how a field's bytes are decoded before they are
+/// read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Process {
+    /// `zlib`: inflated.
+    Zlib,
+    /// `xor(key)`: each byte xored with an int key, or with a bytes key
+    /// over and over.
+    Xor(Expr),
+    /// `rol(n)`: each byte's bits rotated left by n.
+    Rol(Expr),
+    /// `ror(n)`: each byte's bits rotated right by n.
+    Ror(Expr),
+    /// Any other name: a processor written for Kaitai's compiled parsers,
+    /// which an interpreter cannot run.
+    Other(String),
+}
+
+impl Process {
+    /// Its name as written: `zlib`, `xor`.
+    pub fn name(&self) -> &str {
+        match self {
+            Process::Zlib => "zlib",
+            Process::Xor(_) => "xor",
+            Process::Rol(_) => "rol",
+            Process::Ror(_) => "ror",
+            Process::Other(name) => name,
+        }
+    }
+}
+
+/// A `process:` value.
+fn process(s: &str, path: &str) -> Result<Process> {
+    let (name, args) = match s.find('(') {
+        Some(open) => {
+            let Some(inner) = s[open + 1..].trim_end().strip_suffix(')') else {
+                return refuse(path, format!("'{s}': a '(' is not closed"));
+            };
+            let args = match kexpr::parse(&format!("[{inner}]")) {
+                Ok(Expr::Array(args)) => args,
+                Ok(_) => return refuse(path, format!("'{s}': the arguments are not a list")),
+                Err(e) => return refuse(path, format!("'{s}': {e}")),
+            };
+            (s[..open].trim(), args)
+        }
+        None => (s.trim(), Vec::new()),
+    };
+    if !name.split('.').all(is_ident) {
+        return refuse(path, format!("'{name}' is not a processor"));
+    }
+    let one = |args: Vec<Expr>| match <[Expr; 1]>::try_from(args) {
+        Ok([arg]) => Ok(arg),
+        Err(args) => refuse(
+            path,
+            format!("{name} takes 1 argument, but was given {}", args.len()),
+        ),
+    };
+    Ok(match name {
+        "zlib" if args.is_empty() => Process::Zlib,
+        "zlib" => return refuse(path, "zlib takes no arguments"),
+        "xor" => Process::Xor(one(args)?),
+        "rol" => Process::Rol(one(args)?),
+        "ror" => Process::Ror(one(args)?),
+        _ => Process::Other(name.to_owned()),
+    })
 }
 
 /// Read a `.ksy` document.
@@ -329,7 +398,8 @@ fn boolean(y: &Yaml, path: &str) -> Result<bool> {
 fn integer(y: &Yaml, path: &str) -> Result<i128> {
     match y {
         Yaml::Integer(n) => Ok(*n as i128),
-        Yaml::String(s) => match kexpr::parse_int(s) {
+        // Past i64, the YAML reader takes digits for a float.
+        Yaml::String(s) | Yaml::Real(s) => match kexpr::parse_int(s) {
             Some(n) => Ok(n),
             None => refuse(path, format!("'{s}' is not a number")),
         },
@@ -852,7 +922,10 @@ fn attr_with(y: &Yaml, path: &str, index: usize, extra: &[&str]) -> Result<Attr>
             .map(|t| byte(t, &at("pad-right")))
             .transpose()?,
         valid,
-        process: opt_string(get("process"), &at("process"))?,
+        parent: get("parent").map(|e| expr(e, &at("parent"))).transpose()?,
+        process: opt_string(get("process"), &at("process"))?
+            .map(|p| process(&p, &at("process")))
+            .transpose()?,
         ty,
     };
     check_attr(&attr, path)?;
@@ -877,7 +950,9 @@ fn check_attr(a: &Attr, path: &str) -> Result<()> {
         _ if a.contents.is_some() && a.ty != TypeRef::Bytes => {
             refuse(path, "contents cannot have a type")
         }
-        _ if a.process.is_some() && !sized => refuse(path, "process needs size or size-eos"),
+        _ if a.process.is_some() && !sized && a.terminator.is_none() => {
+            refuse(path, "process needs size, size-eos or terminator")
+        }
         _ => Ok(()),
     }
 }

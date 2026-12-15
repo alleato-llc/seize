@@ -87,8 +87,15 @@ fn update(app: &mut App, message: Message) -> Task<Message> {
     }))
 }
 
-fn subscription(_app: &App) -> Subscription<Message> {
+fn subscription(app: &App) -> Subscription<Message> {
+    // Only while fields are held back for typing to pause: a frame's tick
+    // to read them once it has.
+    let ticks = match app.fields_due(std::time::Instant::now()) {
+        Some(_) => iced::window::frames().map(Message::Tick),
+        None => Subscription::none(),
+    };
     Subscription::batch([
+        ticks,
         iced::system::theme_changes().map(appearance),
         iced::window::open_events().map(Message::WindowOpened),
         iced::window::close_requests().map(Message::CloseRequested),

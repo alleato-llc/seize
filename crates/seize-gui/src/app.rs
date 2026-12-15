@@ -3,6 +3,7 @@
 //! editing session synchronously.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rime::theme::{Accent, Appearance, Palette};
 use seize_core::copy::Style;
@@ -185,6 +186,9 @@ pub enum Message {
     Format(FormatChoice),
     /// Choose a `.ksy` to read the fields by.
     OpenFormat,
+    /// Time has passed: fields held back while typing went on may be due
+    /// ([`App::fields_due`]).
+    Tick(Instant),
 }
 
 /// Work for the runtime.
@@ -317,13 +321,25 @@ impl App {
     /// Read the fields again if the bytes changed, and pick the one at the
     /// cursor if it moved; only while they are shown.
     fn fields(&mut self) {
+        self.fields_at(None);
+    }
+
+    /// As after an edit: a big tree waits for typing to pause.
+    fn fields_when_idle(&mut self, now: Instant) {
+        self.fields_at(Some(now));
+    }
+
+    fn fields_at(&mut self, idle: Option<Instant>) {
         if self.side != Side::Fields {
             return;
         }
         self.make_outline();
         let cursor = self.editor.cursor();
         if let Some(outline) = &mut self.outline {
-            outline.refresh(self.editor.doc());
+            match idle {
+                Some(now) => outline.refresh_when_idle(self.editor.doc(), now),
+                None => outline.refresh(self.editor.doc()),
+            };
             if self.followed != Some(cursor) {
                 outline.follow(cursor);
                 self.followed = Some(cursor);
@@ -401,16 +417,15 @@ impl App {
         let Some(tree) = self.outline.as_ref().and_then(|o| o.tree()) else {
             return;
         };
-        let (range, path) = (tree.nodes[index].range.clone(), tree.path(index));
+        let (range, path) = (tree.place(index), tree.path(index));
+        let place = tree.place_text(index);
         if range.is_empty() {
             self.say(format!("{path}: worked out, not read from the file"));
             return;
         }
-        self.editor.select(range.clone());
+        self.editor.select(range);
         self.followed = Some(self.editor.cursor());
-        let n = range.end - range.start;
-        let bytes = if n == 1 { "byte" } else { "bytes" };
-        self.say(format!("{path}: {n} {bytes} at {:#x}", range.start));
+        self.say(format!("{path}: {place}"));
         self.reveal();
     }
 
@@ -705,10 +720,21 @@ impl App {
         }
     }
 
+    /// How long from `now` until fields held back while typing goes on
+    /// are read again; none when nothing is held back. While there is,
+    /// the runtime sends [`Message::Tick`].
+    pub fn fields_due(&self, now: Instant) -> Option<Duration> {
+        self.outline.as_ref()?.due(now)
+    }
+
     /// Apply `message`; return the work it leaves for the runtime.
     pub fn step(&mut self, message: Message) -> Vec<Effect> {
+        let now = match message {
+            Message::Tick(now) => now,
+            _ => Instant::now(),
+        };
         let effects = self.apply(message);
-        self.fields();
+        self.fields_when_idle(now);
         self.title_text = self.title();
         effects
     }
@@ -814,6 +840,7 @@ impl App {
                 }
             }
             Message::Side(side) => self.side = side,
+            Message::Tick(_) => {}
             Message::Field(index) => {
                 self.fields();
                 if let Some(outline) = &mut self.outline {

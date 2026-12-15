@@ -118,10 +118,20 @@ impl Session {
     /// A session with `name` holding `bytes` open, its fields read by
     /// the built-in formats only (never the user's own folder).
     pub fn with_fields(name: &str, bytes: &[u8]) -> Session {
+        Session::with_formats(seize_core::structure::Formats::builtin(), name, bytes)
+    }
+
+    /// A session with `name` holding `bytes` open, its fields read by
+    /// `formats`.
+    pub fn with_formats(
+        formats: seize_core::structure::Formats,
+        name: &str,
+        bytes: &[u8],
+    ) -> Session {
         let mut s = Session::new();
         let blank = App::new(Box::new(s.dialogs.clone()));
         let app = std::mem::replace(&mut s.app, blank);
-        s.app = app.with_formats(seize_core::structure::Formats::builtin());
+        s.app = app.with_formats(formats);
         let path = s.file(name, bytes);
         s.dialogs.path(&path);
         s.send(Message::Open);

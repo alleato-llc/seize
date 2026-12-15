@@ -10,8 +10,9 @@
 //! - [`outline`]: a document's fields as the window and terminal list them.
 //!
 //! seize interprets the `.ksy` itself rather than compiling it. What it
-//! does not handle yet (`process`, `sizeof<>`) is reported on the field
-//! it affects, and the rest of the file is still read.
+//! does not handle yet (`sizeof<>`, processors written for compiled
+//! parsers) is reported on the field it affects, and the rest of the file
+//! is still read. `tests/kaitai` runs Kaitai's own tests against it.
 
 pub mod formats;
 pub mod kexpr;
@@ -22,8 +23,8 @@ pub mod tree;
 
 pub use formats::{Formats, Source};
 pub use ksy::{load, KsyError, Spec};
-pub use outline::{Outline, Row};
-pub use parse::{parse, parse_with, Limits};
+pub use outline::{Outline, Row, PAUSE, QUICK_FIELDS};
+pub use parse::{parse, parse_and_eval, parse_with, Limits};
 
 pub use tree::{Node, Tree, Value};
 

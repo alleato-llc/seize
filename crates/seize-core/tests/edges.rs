@@ -838,12 +838,21 @@ mod structure {
             "there is no type 'vlq' (it may be in an import not found: /common/vlq)"
         );
         assert_eq!(value(&t, "b"), Value::Int(2));
-        // process: the bytes as they are.
-        let t = tree(&one("  - {id: a, size: 2, process: zlib}"), &[1, 2]);
+        // A processor written for Kaitai's compiled parsers: the bytes as
+        // they are.
+        let t = tree(&one("  - {id: a, size: 2, process: my_cipher(3)}"), &[1, 2]);
         assert_eq!(
             problem(&t, "a"),
-            "not decoded: process 'zlib' is not supported yet"
+            "not decoded: 'my_cipher' is a processor written for Kaitai's compiled parsers"
         );
+        assert!(matches!(
+            value(&t, "a"),
+            Value::Bytes {
+                at: Some(0),
+                len: 2,
+                ..
+            }
+        ));
         // No byte order at all, and one whose switch has no case.
         let t = tree("meta: {id: t}\nseq: [{id: a, type: u2}]", &[0, 0]);
         assert!(problem(&t, "a").contains("needs a byte order"));
@@ -860,6 +869,130 @@ mod structure {
             "the encoding EBCDIC is not supported yet; shown as bytes"
         );
         assert!(matches!(value(&t, "a"), Value::Bytes { len: 2, .. }));
+    }
+
+    #[test]
+    fn process_that_cannot_be_decoded_says_why_and_reading_goes_on() {
+        // Not zlib at all, then a type read from it: shown raw, and the
+        // field after still read.
+        let ksy = "meta: {id: t}\nseq:\n  - {id: a, size: 2, process: zlib}\n  - {id: b, size: 2, type: x, process: zlib}\n  - {id: c, type: u1}\ntypes:\n  x:\n    seq: [{id: n, type: u1}]\n";
+        let t = tree(ksy, &[1, 2, 3, 4, 5]);
+        assert_eq!(problem(&t, "a"), "not decoded: not zlib data, or cut short");
+        assert_eq!(problem(&t, "b"), "not decoded: not zlib data, or cut short");
+        assert!(matches!(
+            value(&t, "b"),
+            Value::Bytes {
+                at: Some(2),
+                len: 2,
+                ..
+            }
+        ));
+        assert_eq!(value(&t, "c"), Value::Int(5));
+        // A key that is not a key.
+        let t = tree(&one("  - {id: a, size: 2, process: 'xor([])'}"), &[1, 2]);
+        assert_eq!(problem(&t, "a"), "not decoded: xor: the key is empty");
+        let t = tree(&one("  - {id: a, size: 2, process: 'xor(\"k\")'}"), &[1, 2]);
+        assert_eq!(
+            problem(&t, "a"),
+            "not decoded: xor: needs an int or bytes, not text"
+        );
+        let t = tree(&one("  - {id: a, size: 2, process: rol(nope)}"), &[1, 2]);
+        assert_eq!(problem(&t, "a"), "not decoded: there is no field 'nope'");
+    }
+
+    #[test]
+    fn process_is_bounded_whatever_the_format_says() {
+        // 64 KiB of zeros packs into a few hundred bytes; with 4 KiB to
+        // decode it is refused, not inflated.
+        let zeros = miniz_oxide::deflate::compress_to_vec_zlib(&[0u8; 65536], 9);
+        let ksy = one("  - {id: a, size-eos: true, process: zlib}");
+        let spec = load(&ksy).unwrap();
+        let limits = Limits {
+            decode: 4096,
+            ..Limits::default()
+        };
+        let t = parse_with(&spec, &[], &Buffer::from_bytes(zeros.clone()), limits);
+        assert_eq!(
+            problem(&t, "a"),
+            "not decoded: it unpacks to more than the 4096 bytes seize decodes in one parse"
+        );
+        // Input past the limit is not even read.
+        let limits = Limits {
+            decode: 16,
+            ..Limits::default()
+        };
+        let t = parse_with(&spec, &[], &Buffer::from_bytes(vec![0; 17]), limits);
+        assert_eq!(
+            problem(&t, "a"),
+            "not decoded: 17 bytes is more than the 16 bytes seize decodes in one parse"
+        );
+        // The limit is for the parse, not each field: the second xor is
+        // refused once the first has used it up.
+        let spec = load(&one(
+            "  - {id: a, size: 8, process: xor(1)}\n  - {id: b, size: 8, process: xor(1)}",
+        ))
+        .unwrap();
+        let limits = Limits {
+            decode: 20,
+            ..Limits::default()
+        };
+        let t = parse_with(&spec, &[], &Buffer::from_bytes(vec![0; 16]), limits);
+        assert_eq!(t.nodes[t.find("a").unwrap()].problem, None);
+        assert_eq!(
+            problem(&t, "b"),
+            "not decoded: 8 bytes is more than the 20 bytes seize decodes in one parse"
+        );
+        // With the default limit, the 64 KiB comes out whole.
+        let t = tree(&ksy, &zeros);
+        assert!(matches!(
+            value(&t, "a"),
+            Value::Bytes {
+                at: None,
+                len: 65536,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn sizeof_a_type_with_no_fixed_size_says_why() {
+        let ksy = "meta: {id: t}\nseq: [{id: n, type: u1}]\ninstances:\n  a: {value: 'sizeof<v>'}\n  b: {value: 'sizeof<nope>'}\n  c: {value: 'bitsizeof<f>'}\n  d: {value: 'sizeof<strz>'}\ntypes:\n  v:\n    seq: [{id: s, size: _parent.n}]\n  f:\n    seq: [{id: x, type: b3}, {id: y, type: b2}]\n";
+        let t = tree(ksy, &[1]);
+        assert_eq!(problem(&t, "a"), "the size of 'v' is not fixed");
+        assert_eq!(problem(&t, "b"), "there is no type 'nope'");
+        assert_eq!(value(&t, "c"), Value::Int(5));
+        assert_eq!(problem(&t, "d"), "the size of 'strz' is not fixed");
+    }
+
+    #[test]
+    fn a_parent_that_is_not_a_struct_is_refused_on_its_field() {
+        let ksy = "meta: {id: t}\nseq:\n  - {id: a, type: x, parent: 3}\n  - {id: b, type: x, parent: nope}\ntypes:\n  x:\n    seq: [{id: n, type: u1}]\n";
+        let t = tree(ksy, &[1, 2]);
+        assert_eq!(problem(&t, "a"), "parent: needs a struct, not a number");
+        let t = tree(&ksy.replace("parent: 3", "parent: _root"), &[1, 2]);
+        assert_eq!(problem(&t, "b"), "parent: there is no field 'nope'");
+    }
+
+    #[test]
+    fn process_written_wrong_is_refused() {
+        for (process, why) in [
+            ("'zlib(1)'", "zlib takes no arguments"),
+            ("xor", "xor takes 1 argument, but was given 0"),
+            ("'rol(1, 2)'", "rol takes 1 argument, but was given 2"),
+            ("'xor(1'", "'xor(1': a '(' is not closed"),
+            ("'9x'", "'9x' is not a processor"),
+        ] {
+            let ksy = one(&format!("  - {{id: a, size: 1, process: {process}}}"));
+            let e = load(&ksy).unwrap_err().to_string();
+            assert_eq!(e, format!("seq[0].process: {why}"), "{process}");
+        }
+        let e = load(&one("  - {id: a, type: u1, process: zlib}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("process needs size, size-eos or terminator"),
+            "{e}"
+        );
     }
 
     #[test]

@@ -547,3 +547,87 @@ fn imported_types_come_from_their_own_format() {
     assert_eq!(at(&t, "when.day").value, Value::Int(7));
     assert_eq!(shown(&t, "k"), "one (1)");
 }
+
+/// A chunk whose body is zlib, read as a type: the fields come from the
+/// decoded bytes, and say so.
+const PACKED: &str = r#"
+meta: {id: packed, endian: be}
+seq:
+  - {id: len, type: u2}
+  - {id: body, size: len, type: body, process: zlib}
+  - {id: key, size: 2}
+  - {id: hidden, size: 4, process: xor(key)}
+  - {id: spun, size: 1, process: rol(4)}
+  - {id: unspun, size: 1, process: ror(12)}
+types:
+  body:
+    seq:
+      - {id: count, type: u1}
+      - {id: names, type: strz, encoding: ASCII, repeat: expr, repeat-expr: count}
+    instances:
+      left: {value: '_io.size - _io.pos'}
+      tail: {pos: 1, size: 3, type: str, encoding: ASCII}
+instances:
+  first: {value: 'body.names[0]'}
+"#;
+
+fn packed() -> (Vec<u8>, Vec<u8>) {
+    let body = b"\x02abc\0de\0".to_vec();
+    let zipped = miniz_oxide::deflate::compress_to_vec_zlib(&body, 6);
+    let mut file = (zipped.len() as u16).to_be_bytes().to_vec();
+    file.extend_from_slice(&zipped);
+    file.extend_from_slice(&[0x0f, 0xf0]);
+    file.extend_from_slice(&[b'h' ^ 0x0f, b'i' ^ 0xf0, b'!' ^ 0x0f, b'?' ^ 0xf0]);
+    file.push(0x12u8.rotate_right(4));
+    file.push(0x34u8.rotate_left(4));
+    (file, zipped)
+}
+
+#[test]
+fn process_decodes_and_reads_the_type_from_what_it_decoded() {
+    let (file, zipped) = packed();
+    let t = tree(PACKED, &file);
+    no_problems(&t);
+    let body = at(&t, "body");
+    assert_eq!(body.ty, "body (zlib)");
+    assert_eq!(body.range, 2..2 + zipped.len() as u64);
+    assert_eq!(body.decoded, None);
+    // Inside, offsets count in the decoded bytes.
+    let names = t.find("body.names[1]").unwrap();
+    assert_eq!(t.nodes[names].range, 5..8);
+    assert_eq!(t.nodes[names].decoded, t.find("body"));
+    assert_eq!(shown(&t, "body.names[1]"), "\"de\"");
+    assert_eq!(t.place(names), 2..2 + zipped.len() as u64);
+    assert_eq!(t.place_text(names), "3 bytes at 0x5 of what body decoded");
+    // _io inside is the decoded stream; pos instances read from it.
+    assert_eq!(shown(&t, "body.left"), "0");
+    assert_eq!(shown(&t, "body.tail"), "\"abc\"");
+    assert_eq!(shown(&t, "first"), "\"abc\"");
+    // The cursor in the packed bytes finds the packed field, never a
+    // field of the decoded bytes, and the tint is the same.
+    assert_eq!(t.at(3), t.find("body"));
+    assert!(t
+        .within(0..file.len() as u64)
+        .all(|i| t.nodes[i].decoded.is_none()));
+    // xor with a key from a field, rol and ror.
+    assert_eq!(at(&t, "hidden").ty, "bytes (xor)");
+    assert_eq!(shown(&t, "hidden"), "68 69 21 3f (4 bytes)");
+    assert_eq!(shown(&t, "spun"), "12 (1 byte)");
+    assert_eq!(shown(&t, "unspun"), "34 (1 byte)");
+}
+
+#[test]
+fn processed_bytes_are_whole_in_expressions() {
+    let ksy = r#"
+meta: {id: t}
+seq:
+  - {id: a, size: 4, process: 'xor([1, 2])'}
+  - {id: b, size: 1, if: 'a == [0x41, 0x42, 0x43, 0x44]'}
+instances:
+  c: {value: a.length}
+"#;
+    let t = tree(ksy, &[0x40, 0x40, 0x42, 0x46, 9]);
+    no_problems(&t);
+    assert_eq!(shown(&t, "b"), "09 (1 byte)");
+    assert_eq!(shown(&t, "c"), "4");
+}

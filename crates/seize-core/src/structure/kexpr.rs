@@ -78,6 +78,12 @@ pub enum Expr {
     Member(Box<Expr>, String),
     Call(Box<Expr>, String, Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
+    /// `sizeof<t>` (bytes) or `bitsizeof<t>` (`bits`): the size a type
+    /// always has.
+    SizeOf {
+        ty: String,
+        bits: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -199,7 +205,33 @@ fn tokens(input: &str) -> Result<Vec<Token>, KexprError> {
                         'n' => '\n',
                         't' => '\t',
                         'r' => '\r',
-                        '0' => '\0',
+                        // `\u00a3`: a code point, four hex digits.
+                        'u' => {
+                            let hex: String = chars.get(i..i + 4).unwrap_or(&[]).iter().collect();
+                            let c = u32::from_str_radix(&hex, 16)
+                                .ok()
+                                .filter(|_| hex.len() == 4)
+                                .and_then(char::from_u32);
+                            let Some(c) = c else {
+                                return fail("'\\u' needs four hex digits");
+                            };
+                            i += 4;
+                            c
+                        }
+                        // `\0`, `\177`: octal, up to three digits.
+                        '0'..='7' => {
+                            let mut n = e.to_digit(8).unwrap_or(0);
+                            for _ in 0..2 {
+                                match chars.get(i).and_then(|d| d.to_digit(8)) {
+                                    Some(d) => {
+                                        n = n * 8 + d;
+                                        i += 1;
+                                    }
+                                    None => break,
+                                }
+                            }
+                            char::from_u32(n).unwrap_or('\0')
+                        }
                         'a' => '\x07',
                         'b' => '\x08',
                         'e' => '\x1b',
@@ -456,7 +488,19 @@ impl Parser {
             Token::Ident(word) => match word.as_str() {
                 "true" => Ok(Expr::Bool(true)),
                 "false" => Ok(Expr::Bool(false)),
-                "sizeof" | "bitsizeof" => fail(format!("'{word}' is not supported yet")),
+                "sizeof" | "bitsizeof" => {
+                    self.expect_op("<")?;
+                    let mut ty = self.ident()?;
+                    while self.eat_op("::") {
+                        ty.push_str("::");
+                        ty.push_str(&self.ident()?);
+                    }
+                    self.expect_op(">")?;
+                    Ok(Expr::SizeOf {
+                        ty,
+                        bits: word == "bitsizeof",
+                    })
+                }
                 "and" | "or" | "not" => fail(format!("'{word}' needs something before it")),
                 _ => {
                     let mut path = vec![word];
@@ -573,7 +617,16 @@ mod tests {
         assert!(parse("'open").is_err());
         assert!(parse("1 2").is_err());
         assert!(parse("a $ b").is_err());
-        assert!(parse("sizeof<u4>").is_err());
+        assert_eq!(
+            parse("bitsizeof<a::b>"),
+            Ok(Expr::SizeOf {
+                ty: "a::b".into(),
+                bits: true
+            })
+        );
+        assert!(parse("sizeof<u4").is_err());
+        assert_eq!(parse(r#""\u00a3\101""#), Ok(Expr::Str("£A".into())));
+        assert!(parse(r#""\u00g3""#).is_err());
         assert!(parse("0x").is_err());
     }
 }

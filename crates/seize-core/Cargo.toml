@@ -16,6 +16,8 @@ base64 = "0.22"
 thiserror = "2"
 # Kaitai Struct formats (.ksy) are YAML.
 yaml-rust2 = "0.13"
+# zlib, for fields a format marks `process: zlib`.
+miniz_oxide = "0.9"
 
 [dev-dependencies]
 # The piece table checked against a plain Vec under random edits.

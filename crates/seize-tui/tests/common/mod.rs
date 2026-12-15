@@ -70,10 +70,19 @@ impl Session {
     /// A session with `bytes` open as `name`, its fields read by the
     /// built-in formats only (never the user's own folder).
     pub fn with_fields(name: &str, bytes: &[u8]) -> Session {
+        Session::with_formats(seize_core::structure::Formats::builtin(), name, bytes)
+    }
+
+    /// A file `name` of `bytes`, opened with `formats` for its fields.
+    pub fn with_formats(
+        formats: seize_core::structure::Formats,
+        name: &str,
+        bytes: &[u8],
+    ) -> Session {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
         std::fs::write(&path, bytes).unwrap();
-        let app = App::new().with_formats(seize_core::structure::Formats::builtin());
+        let app = App::new().with_formats(formats);
         let mut s = Session { app, dir };
         s.open(&path);
         s

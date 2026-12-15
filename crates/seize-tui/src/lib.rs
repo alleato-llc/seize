@@ -14,6 +14,7 @@ pub mod ui;
 
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::Instant;
 
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
@@ -49,6 +50,13 @@ pub fn run(path: Option<&Path>) -> io::Result<()> {
         }
         if app.should_quit() {
             return Ok(());
+        }
+        // Fields held back while typing goes on are read once it pauses.
+        if let Some(wait) = app.fields_due(Instant::now()) {
+            if !event::poll(wait)? {
+                app.tick(Instant::now());
+                continue;
+            }
         }
         match event::read()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => app.handle_key(key),

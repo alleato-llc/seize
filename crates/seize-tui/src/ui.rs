@@ -334,16 +334,7 @@ fn render_fields(app: &App, frame: &mut Frame, area: Rect) {
     }
     if let Some(p) = picked {
         let node = &tree.nodes[p];
-        let size = node.range.end - node.range.start;
-        let place = match &node.bits {
-            Some(b) => format!(
-                "{} bits at {:#x}.{}",
-                b.end - b.start,
-                b.start / 8,
-                b.start % 8
-            ),
-            None => format!("{size} bytes at {:#x}", node.range.start),
-        };
+        let place = tree.place_text(p);
         lines.push(Line::raw(fit(tree.path(p))));
         lines.push(Line::styled(
             fit(format!("{}  \u{00b7}  {place}", node.ty)),

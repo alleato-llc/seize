@@ -221,6 +221,28 @@ fn parse_with_a_format_named_or_a_ksy_file() {
 }
 
 #[test]
+fn parse_marks_fields_read_from_decoded_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = file(dir.path(), "data", &[0xfe, 0xfd, 9]);
+    let ksy = file(
+        dir.path(),
+        "x.ksy",
+        b"meta: {id: x}\nseq:\n  - {id: a, size: 2, type: pair, process: xor(0xff)}\n  - {id: c, type: u1}\ntypes:\n  pair:\n    seq: [{id: n, type: u1}, {id: m, type: u1}]\n",
+    );
+    let out = stdout(&seize(&["parse", &f, "-f", &ksy]));
+    assert_eq!(
+        out,
+        "00000000         3  x: x\n00000000         2    a: pair (xor)\n      +0         1      n: u1 = 1\n      +1         1      m: u1 = 2\n00000002         1    c: u1 = 9\n"
+    );
+    let json: serde_json::Value = serde_json::from_str(&stdout(&seize(&[
+        "parse", &f, "-f", &ksy, "--json", "--field", "a.m",
+    ])))
+    .unwrap();
+    assert_eq!(json["fields"]["decoded_from"], "a");
+    assert_eq!(json["fields"]["offset"], 1);
+}
+
+#[test]
 fn formats_lists_the_built_in_ones() {
     let out = stdout(&seize(&["formats"]));
     assert!(

@@ -5,15 +5,29 @@
 //! Which fields are open and which is picked are kept by path
 //! (`chunks[2].len`), so they last when the document is read again after an
 //! edit.
+//!
+//! Reading again costs what the tree costs, not what the edit does. A tree
+//! of up to [`QUICK_FIELDS`] fields is read again after every edit; a
+//! bigger one waits until typing has paused for [`PAUSE`]
+//! ([`Outline::refresh_when_idle`]), and keeps showing the fields as they
+//! were until then.
 
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::formats::Formats;
 use super::parse::Limits;
 use super::tree::Tree;
 use crate::Document;
+
+/// The most fields a tree may have to be read again at once after an
+/// edit: a few milliseconds' work.
+pub const QUICK_FIELDS: usize = 5_000;
+
+/// How long typing must pause before a bigger tree is read again.
+pub const PAUSE: Duration = Duration::from_millis(250);
 
 /// One row of the list: a field, how deep it is (0 for the root's own
 /// fields), whether it has fields and whether they are shown.
@@ -42,6 +56,9 @@ pub struct Outline {
     /// The field picked, by path.
     picked: Option<String>,
     limits: Limits,
+    /// A read held back while typing goes on: the document's changes as
+    /// last seen, and when they were first seen.
+    waiting: Option<(u64, Instant)>,
 }
 
 impl Outline {
@@ -56,6 +73,7 @@ impl Outline {
             open_at: HashSet::new(),
             picked: None,
             limits: Limits::default(),
+            waiting: None,
         }
     }
 
@@ -72,6 +90,7 @@ impl Outline {
         self.open.clear();
         self.open_at.clear();
         self.picked = None;
+        self.waiting = None;
     }
 
     /// Read `doc` with `format` (an id, or a `.ksy` file), or with the one
@@ -97,9 +116,48 @@ impl Outline {
         }
     }
 
-    /// Read `doc` again if its bytes changed since it was last read.
-    /// Returns whether it was read.
+    /// Read `doc` again if its bytes changed since it was last read, as
+    /// after an edit: at once if the tree is small, else only once the
+    /// changes have stopped for [`PAUSE`] (by `now`). Returns whether it
+    /// was read.
+    pub fn refresh_when_idle(&mut self, doc: &Document, now: Instant) -> bool {
+        let changes = doc.changes();
+        if self.read_at == Some(changes) {
+            self.waiting = None;
+            return false;
+        }
+        let big = self
+            .tree
+            .as_ref()
+            .is_some_and(|t| t.nodes.len() > QUICK_FIELDS);
+        if big && self.read_at.is_some() {
+            match self.waiting {
+                Some((seen, since)) if seen == changes => {
+                    if now.saturating_duration_since(since) < PAUSE {
+                        return false;
+                    }
+                }
+                _ => {
+                    self.waiting = Some((changes, now));
+                    return false;
+                }
+            }
+        }
+        self.refresh(doc)
+    }
+
+    /// How long from `now` until a read held back by
+    /// [`Outline::refresh_when_idle`] is due; none when none is.
+    pub fn due(&self, now: Instant) -> Option<Duration> {
+        let (_, since) = self.waiting?;
+        Some(PAUSE.saturating_sub(now.saturating_duration_since(since)))
+    }
+
+    /// Read `doc` again now if its bytes changed since it was last read:
+    /// before anything is done with its fields. Returns whether it was
+    /// read.
     pub fn refresh(&mut self, doc: &Document) -> bool {
+        self.waiting = None;
         if self.read_at == Some(doc.changes()) {
             return false;
         }
@@ -238,23 +296,26 @@ impl Outline {
         let tree = self.tree.as_ref()?;
         let mut index = self.picked()?;
         loop {
-            let node = &tree.nodes[index];
-            let covered = selected == Some(&node.range) || node.range.is_empty();
-            match node.parent {
+            let place = tree.place(index);
+            let covered = selected == Some(&place) || place.is_empty();
+            match tree.nodes[index].parent {
                 Some(parent) if covered && parent != 0 => index = parent,
                 _ => break,
             }
         }
-        if tree.nodes[index].range.is_empty() {
+        if tree.place(index).is_empty() {
             return None;
         }
         self.pick(index);
         Some(index)
     }
 
-    /// The bytes a field covers.
+    /// The bytes of the file a field covers, or, for one read from
+    /// decoded bytes, those it was decoded from ([`Tree::place`]).
     pub fn span(&self, index: usize) -> Option<Range<u64>> {
-        Some(self.tree.as_ref()?.nodes.get(index)?.range.clone())
+        let tree = self.tree.as_ref()?;
+        tree.nodes.get(index)?;
+        Some(tree.place(index))
     }
 
     /// Where the next field with no fields inside it starts after
@@ -277,7 +338,10 @@ mod tests {
 
     fn outline() -> (Outline, Document) {
         let mut formats = Formats::new();
-        let dir = std::env::temp_dir().join(format!("seize-outline-{}", std::process::id()));
+        // One folder a call: tests run side by side.
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("seize-outline-{}-{call}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let ksy = dir.join("pair.ksy");
         std::fs::write(
@@ -291,6 +355,59 @@ mod tests {
             Outline::new(formats),
             Document::from_bytes(vec![0xab, 1, 2, 3]),
         )
+    }
+
+    #[test]
+    fn a_big_tree_waits_for_typing_to_pause() {
+        use crate::document::Kind;
+        let mut formats = Formats::new();
+        let dir = std::env::temp_dir().join(format!("seize-outline-big-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ksy = dir.join("many.ksy");
+        std::fs::write(
+            &ksy,
+            "meta: {id: many}\nseq: [{id: b, type: u1, repeat: eos}]\n",
+        )
+        .unwrap();
+        formats.load_file(&ksy).unwrap();
+        let mut o = Outline::new(formats);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // Small: read again at once, every time.
+        let mut doc = Document::from_bytes(vec![0; 10]);
+        o.use_format("many", &doc).unwrap();
+        doc.overwrite(0, &[1], Kind::Other, 0);
+        assert!(o.refresh_when_idle(&doc, at(0)));
+        assert_eq!(o.due(at(0)), None);
+
+        // Big: an edit is held back while typing goes on...
+        let mut doc = Document::from_bytes(vec![0; QUICK_FIELDS + 1]);
+        o.reset();
+        o.use_format("many", &doc).unwrap();
+        doc.overwrite(0, &[1], Kind::Other, 0);
+        assert!(!o.refresh_when_idle(&doc, at(0)));
+        assert_eq!(o.tree().unwrap().show(2), "0", "the fields as they were");
+        assert_eq!(o.due(at(100)), Some(PAUSE - Duration::from_millis(100)));
+        doc.overwrite(1, &[2], Kind::Other, 1);
+        assert!(
+            !o.refresh_when_idle(&doc, at(200)),
+            "another key: wait again"
+        );
+        assert!(!o.refresh_when_idle(&doc, at(400)));
+        assert_eq!(o.due(at(450)), Some(Duration::ZERO));
+        // ...and read once it pauses.
+        assert!(o.refresh_when_idle(&doc, at(450)));
+        assert_eq!(o.due(at(450)), None);
+        assert_eq!(o.tree().unwrap().show(2), "1");
+        assert!(!o.refresh_when_idle(&doc, at(900)), "nothing changed");
+
+        // Doing something with the fields reads them now.
+        doc.overwrite(0, &[7], Kind::Other, 0);
+        assert!(!o.refresh_when_idle(&doc, at(1000)));
+        assert!(o.refresh(&doc));
+        assert_eq!(o.due(at(1000)), None);
+        assert_eq!(o.tree().unwrap().show(2), "7");
     }
 
     #[test]

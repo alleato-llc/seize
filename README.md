@@ -116,11 +116,26 @@ class, SQLite, dBase, AU and RIFF (`crates/seize-core/formats`). Your own go
 in `~/.config/seize/formats` (or `$SEIZE_FORMATS`); one with the id of a
 built-in format takes its place.
 
-seize reads the `.ksy` itself rather than compiling it. What it does not
-handle (`process`, such as zlib, and `sizeof<>`) is marked on the field it
-affects, and the rest of the file is still read; a field that cannot be
-read says why (`! needs 4 bytes, but only 1 left`). A parse stops after
-100,000 fields.
+seize reads the `.ksy` itself rather than compiling it, and passes 307 of
+the 320 tests in Kaitai's own suite (`crates/seize-core/tests/kaitai`; the
+rest, and why, are in its `EXPECTED`). What it does not handle (processors
+and types written for Kaitai's compiled parsers, text in Shift_JIS) is
+marked on the field it affects, and the rest of the file is still read; a
+field that cannot be read says why (`! needs 4 bytes, but only 1 left`). A
+parse stops after 100,000 fields.
+
+Fields a format compresses or scrambles (`process: zlib`, `xor`, `rol`,
+`ror`) are decoded, at most 16 MiB in one parse, and read from what they
+decode to: a PNG's compressed text is shown as text. Their offsets count
+in the decoded bytes, marked `+`:
+
+```
+00000079        15          text_zlib: international_text (zlib)
+      +0         7            value: str = "Grüße"
+```
+
+While you edit, the fields are read again after each change; a file of more
+than 5,000 fields is read again once typing pauses.
 
 ## Building
 

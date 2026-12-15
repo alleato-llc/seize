@@ -28,9 +28,14 @@ is arranged and what must stay true.
   `detect` picks a format by signature, then extension; `Formats` holds
   the built-in `.ksy` files of `crates/seize-core/formats` (unchanged
   gallery copies; see its README) and the user's folder, and resolves
-  imports by id). What Kaitai has
+  imports by id). `process` (zlib, xor, rol, ror) decodes within
+  `Limits::decode` into a second stream; fields read from it carry
+  `Node::decoded` and stand for the bytes they came from
+  (`Tree::place`). What Kaitai has
   and seize does not handle yet is a `problem` on the field it affects,
-  never a refusal of the whole file.
+  never a refusal of the whole file. `tests/kaitai` is Kaitai's own test
+  suite, run by `tests/kaitai.rs`; `EXPECTED` there lists what does not
+  pass yet, and must stay true.
 - `crates/seize-tui`: the terminal editor, started as `seize tui [FILE]`.
   `App` is plain state (`handle_key`, `handle_paste` in; `ui::render`
   draws it); `run` is the terminal loop, which also sends copies to the
@@ -51,7 +56,9 @@ is arranged and what must stay true.
   many rows fit with `Fits`), and shades the field bands it is handed; a
   candidate for rime once a second app wants it. The Fields panel and the
   terminal's ^T column both drive `structure::Outline`, refreshed on
-  `Document::changes` and following the cursor only when it moves; the
+  `Document::changes` (at once for a small tree, once typing pauses for a
+  big one: `Outline::refresh_when_idle`, `due`, and the frontends' tick)
+  and following the cursor only when it moves; the
   rule for widening a field selection is `Outline::to_select`. `icon` draws `assets/icon.svg`. Built on rime: read
   `../rime/ICED.md` before writing iced code.
 
@@ -71,7 +78,8 @@ Sibling path dependency: `../rime/rime`.
   screen (`App::rows`), and highlights matches only within them. A test
   opens 10 MiB and checks that 41 rows are read for 40 that fit. A
   structure parse is bounded by `structure::Limits` (fields made, nesting,
-  how far a terminator is looked for) whatever the format says, and keeps
+  how far a terminator is looked for, bytes `process` decodes) whatever
+  the format says, and keeps
   raw bytes as a range and a few bytes to show.
 - **Frontends decide nothing.** What a key does, what a selection covers,
   what Overwrite allows, how a paste is read: `Editor`. Validation of

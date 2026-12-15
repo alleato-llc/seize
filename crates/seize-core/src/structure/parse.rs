@@ -9,8 +9,13 @@
 //! known place, so the types around it stop too.
 //!
 //! Costs are bounded whatever the file: [`Limits`] caps the fields made,
-//! how deep types nest, and how far a terminator is looked for. Raw bytes
-//! are kept as a range and a few bytes to show, never copied whole.
+//! how deep types nest, how far a terminator is looked for, and how many
+//! bytes `process` may decode. Raw bytes are kept as a range and a few
+//! bytes to show, never copied whole.
+//!
+//! A field with `process` is decoded (within [`Limits::decode`]) and its
+//! type read from the decoded bytes: a second stream. Fields read from it
+//! say so ([`Node::decoded`]); their ranges count in the decoded bytes.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -18,7 +23,7 @@ use std::ops::Range;
 
 use super::kexpr::{Binary, Expr, Unary};
 use super::ksy::{
-    Attr, Case, EndianSpec, EnumSpec, InstanceKind, Repeat, Spec, TypeRef, TypeSpec, Valid,
+    Attr, Case, EndianSpec, EnumSpec, InstanceKind, Process, Repeat, Spec, TypeRef, TypeSpec, Valid,
 };
 use super::tree::{Node, Tree, Value, SHOWN};
 use crate::inspect::Endian;
@@ -33,6 +38,8 @@ pub struct Limits {
     pub depth: usize,
     /// Bytes looked through for one terminator.
     pub scan: u64,
+    /// Bytes `process` may read and make, all fields together.
+    pub decode: u64,
 }
 
 impl Default for Limits {
@@ -41,6 +48,7 @@ impl Default for Limits {
             fields: 100_000,
             depth: 64,
             scan: 1 << 20,
+            decode: 16 << 20,
         }
     }
 }
@@ -51,11 +59,13 @@ pub const EXPR_BYTES: u64 = 1 << 20;
 /// The most bytes of one string decoded.
 pub const STR_KEEP: u64 = 4096;
 
-/// A stream: a window of the buffer, and where reading is in it. `bits`
-/// is where a run of bit fields has got to, counted in bits from the
-/// start of the buffer.
+/// A stream: a window of the buffer (`src` 0) or of decoded bytes (`src`
+/// k, the parser's k-th stream), and where reading is in it. `bits` is
+/// where a run of bit fields has got to, counted in bits from the start
+/// of its source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Io {
+    src: usize,
     start: u64,
     end: u64,
     pos: u64,
@@ -65,6 +75,14 @@ struct Io {
 impl Io {
     fn left(&self) -> u64 {
         self.end.saturating_sub(self.pos)
+    }
+
+    /// Nothing is left: no whole byte, and no bit of a byte begun.
+    fn eof(&self) -> bool {
+        match self.bits {
+            Some(bit) => bit >= self.end * 8,
+            None => self.pos >= self.end,
+        }
     }
 }
 
@@ -110,6 +128,11 @@ struct Frame {
     params: Vec<(String, Val)>,
     /// Its seq has been read (or reading it stopped).
     done: bool,
+    /// Where its seq has got to, or ended, in its stream.
+    end: u64,
+    /// The struct it takes as `_parent` when `parent:` says so (none for
+    /// `parent: false`).
+    parent: Option<Option<usize>>,
 }
 
 /// Where an expression is evaluated: in which struct (and its type), at
@@ -119,6 +142,9 @@ struct Scope {
     node: usize,
     ty: TyPath,
     io: Io,
+    /// `io` stays as it is while the field is read: an instance read from
+    /// another stream, whose expressions see its struct's stream as `_io`.
+    fixed: bool,
     index: Option<i128>,
     it: Option<Val>,
 }
@@ -134,6 +160,21 @@ pub fn parse(spec: &Spec, buffer: &Buffer) -> Tree {
 
 /// Parse `buffer` as `spec`, with the formats it imports, within `limits`.
 pub fn parse_with(spec: &Spec, imports: &[&Spec], buffer: &Buffer, limits: Limits) -> Tree {
+    parse_and_eval(spec, imports, buffer, limits, &[]).0
+}
+
+/// Parse `buffer` as `spec`, then work out each of `exprs` (Kaitai's
+/// expression language) on the parsed root, as a compiled parser's
+/// caller would: what Kaitai's own tests ask of a parse. Each answer is
+/// shown as text (`true`, `42 (0x2a)`, `"abc"`), or says why there is
+/// none.
+pub fn parse_and_eval(
+    spec: &Spec,
+    imports: &[&Spec],
+    buffer: &Buffer,
+    limits: Limits,
+    exprs: &[&str],
+) -> (Tree, Vec<Result<String, String>>) {
     let mut specs = vec![spec];
     specs.extend_from_slice(imports);
     let mut parser = Parser {
@@ -146,8 +187,12 @@ pub fn parse_with(spec: &Spec, imports: &[&Spec], buffer: &Buffer, limits: Limit
         busy: HashSet::new(),
         pending: VecDeque::new(),
         stopped: None,
+        streams: Vec::new(),
+        decoded: 0,
+        parent_next: None,
     };
     let mut io = Io {
+        src: 0,
         start: 0,
         end: buffer.len(),
         pos: 0,
@@ -164,6 +209,7 @@ pub fn parse_with(spec: &Spec, imports: &[&Spec], buffer: &Buffer, limits: Limit
         parent: None,
         children: Vec::new(),
         depth: 0,
+        decoded: None,
     };
     if let Ok(root) = parser.push(root) {
         let ty = TyPath {
@@ -173,7 +219,30 @@ pub fn parse_with(spec: &Spec, imports: &[&Spec], buffer: &Buffer, limits: Limit
         let _ = parser.fill(root, ty, &mut io, Vec::new());
         parser.instances();
     }
-    Tree::new(spec.id.clone(), parser.nodes, parser.stopped)
+    let answers = exprs
+        .iter()
+        .map(|text| {
+            let e = super::kexpr::parse(text).map_err(|e| e.to_string())?;
+            if parser.nodes.is_empty() {
+                return Err("nothing was read".into());
+            }
+            let scope = parser.scope_of(0);
+            match parser.eval(&e, &scope) {
+                Ok(v) => Ok(val_text(&v)),
+                // A field that is not there is null, as in Kaitai.
+                Err(why) => match &e {
+                    Expr::Name(name) | Expr::Member(_, name) if why == absent(name) => {
+                        Ok("null".into())
+                    }
+                    _ => Err(why),
+                },
+            }
+        })
+        .collect();
+    (
+        Tree::new(spec.id.clone(), parser.nodes, parser.stopped),
+        answers,
+    )
 }
 
 struct Parser<'a> {
@@ -193,6 +262,19 @@ struct Parser<'a> {
     /// struct; they are shown once everything else is read.
     pending: VecDeque<usize>,
     stopped: Option<String>,
+    /// Bytes decoded by `process`, each with the field it decoded: the
+    /// k-th is the source `k + 1` of an [`Io`].
+    streams: Vec<(usize, Vec<u8>)>,
+    /// Bytes `process` has read and made so far.
+    decoded: u64,
+    /// The `parent:` of the struct about to be filled.
+    parent_next: Option<Option<usize>>,
+}
+
+/// Why a field asked for has no value: it was not read (its `if` was
+/// false, or a switch had no case for it).
+fn absent(name: &str) -> String {
+    format!("'{name}' is not there: its if was false, or nothing was read for it")
 }
 
 fn eof(need: u64, left: u64) -> String {
@@ -260,6 +342,32 @@ impl<'a> Parser<'a> {
         Ok(index)
     }
 
+    /// The field whose decoded bytes are the source `src`; none for the
+    /// file.
+    fn owner(&self, src: usize) -> Option<usize> {
+        src.checked_sub(1).map(|k| self.streams[k].0)
+    }
+
+    /// The source of the bytes the field `owner` decoded.
+    fn stream_of(&self, owner: usize) -> Option<usize> {
+        self.streams
+            .iter()
+            .position(|(o, _)| *o == owner)
+            .map(|k| k + 1)
+    }
+
+    /// The bytes `range` of the source `src`.
+    fn data(&self, src: usize, range: Range<u64>) -> Vec<u8> {
+        match src {
+            0 => self.buffer.slice(range),
+            k => {
+                let bytes = &self.streams[k - 1].1;
+                let end = (range.end as usize).min(bytes.len());
+                bytes[(range.start as usize).min(end)..end].to_vec()
+            }
+        }
+    }
+
     /// Push `node` with `problem`, and stop.
     fn fail<T>(&mut self, mut node: Node, problem: impl Into<String>) -> Result<T, Stop> {
         node.problem = Some(problem.into());
@@ -267,10 +375,12 @@ impl<'a> Parser<'a> {
         Err(Stop::Failed)
     }
 
-    fn blank(&self, name: String, ty: String, at: u64, parent: usize, doc: Option<String>) -> Node {
+    fn blank(&self, name: String, ty: String, io: &Io, parent: usize, doc: Option<String>) -> Node {
+        let at = io.pos;
         Node {
             name,
             ty,
+            decoded: self.owner(io.src),
             range: at..at,
             bits: None,
             value: Value::Missing,
@@ -399,6 +509,7 @@ impl<'a> Parser<'a> {
                     path: Vec::new(),
                 },
                 Io {
+                    src: 0,
                     start: 0,
                     end: 0,
                     pos: 0,
@@ -406,11 +517,16 @@ impl<'a> Parser<'a> {
                 },
             ),
         };
-        io.pos = self.nodes[node].range.end.max(io.start);
+        // Where its seq has got to (or ended) in its own stream.
+        io.pos = match &self.info[node] {
+            Some(frame) => frame.end,
+            None => self.nodes[node].range.end.max(io.start),
+        };
         Scope {
             node,
             ty,
             io,
+            fixed: false,
             index: None,
             it: None,
         }
@@ -436,6 +552,8 @@ impl<'a> Parser<'a> {
             endian: None,
             params,
             done: false,
+            end: io.pos,
+            parent: self.parent_next.take(),
         });
         let start = io.pos;
         self.nodes[index].range = start..start;
@@ -443,6 +561,7 @@ impl<'a> Parser<'a> {
         self.nodes[index].range = start..io.pos.max(start);
         if let Some(frame) = &mut self.info[index] {
             frame.done = true;
+            frame.end = io.pos.max(start);
         }
         outcome?;
         if !spec.instances.is_empty() {
@@ -490,7 +609,10 @@ impl<'a> Parser<'a> {
             frame.endian = endian;
         }
         for attr in &spec.seq {
-            self.read_attr(attr, index, ty, io)?;
+            self.read_attr(attr, index, ty, io, None)?;
+            if let Some(frame) = &mut self.info[index] {
+                frame.end = io.pos;
+            }
         }
         Ok(())
     }
@@ -543,12 +665,18 @@ impl<'a> Parser<'a> {
             if self.child(index, &instance.id).is_some() {
                 continue;
             }
-            let at = self.nodes[index].range.end;
+            let Some(mut io) = self.info[index].as_ref().map(|f| f.io) else {
+                continue;
+            };
+            io.pos = self.nodes[index].range.end;
+            if self.nodes[index].decoded != self.owner(io.src) {
+                io.pos = self.info[index].as_ref().map_or(io.pos, |f| f.end);
+            }
             let ty = match &instance.kind {
                 InstanceKind::Value { .. } => "value".into(),
                 InstanceKind::Parse { attr, .. } => type_text(&attr.ty),
             };
-            let mut node = self.blank(instance.id.clone(), ty, at, index, instance.doc.clone());
+            let mut node = self.blank(instance.id.clone(), ty, &io, index, instance.doc.clone());
             match result {
                 Ok(None) => continue,
                 Ok(Some(v)) => node.value = to_value(&v),
@@ -649,12 +777,15 @@ impl<'a> Parser<'a> {
                     .ok_or_else(|| format!("pos {p} is outside its stream of {size} bytes"))?;
                 stream.pos = stream.start + p;
             }
-            None if io.is_none() => stream.pos = self.nodes[index].range.end,
+            None if io.is_none() => stream.pos = self.scope_of(index).io.pos,
             None => {}
         }
         stream.bits = None;
         let before = self.nodes[index].children.len();
-        let outcome = self.read_attr(attr, index, &frame.ty, &mut stream);
+        // Read from another stream, its expressions still see its
+        // struct's as `_io`.
+        let own = io.map(|_| scope.io);
+        let outcome = self.read_attr(attr, index, &frame.ty, &mut stream, own);
         let made = self.nodes[index].children[before..]
             .iter()
             .copied()
@@ -667,17 +798,21 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Read `attr` into the struct `sidx` from `io`; its expressions see
+    /// `own` as `_io` when given, else `io`.
     fn read_attr(
         &mut self,
         attr: &'a Attr,
         sidx: usize,
         ty: &TyPath,
         io: &mut Io,
+        own: Option<Io>,
     ) -> Result<(), Stop> {
         let mut scope = Scope {
             node: sidx,
             ty: ty.clone(),
-            io: *io,
+            io: own.unwrap_or(*io),
+            fixed: own.is_some(),
             index: None,
             it: None,
         };
@@ -689,7 +824,7 @@ impl<'a> Parser<'a> {
                     let node = self.blank(
                         attr.id.clone(),
                         type_text(&attr.ty),
-                        io.pos,
+                        io,
                         sidx,
                         attr.doc.clone(),
                     );
@@ -705,7 +840,7 @@ impl<'a> Parser<'a> {
         let mut array = self.blank(
             attr.id.clone(),
             format!("{}[]", type_text(&attr.ty)),
-            io.pos,
+            io,
             sidx,
             attr.doc.clone(),
         );
@@ -741,17 +876,21 @@ impl<'a> Parser<'a> {
                 };
                 for i in 0..count {
                     scope.index = Some(i);
-                    scope.io = *io;
+                    if !scope.fixed {
+                        scope.io = *io;
+                    }
                     self.read_one(attr, format!("[{i}]"), array, scope, io)?;
                 }
                 Ok(())
             }
             Repeat::Eos => {
                 let mut i = 0;
-                while io.pos < io.end {
+                while !io.eof() {
                     let before = (io.pos, io.bits);
                     scope.index = Some(i);
-                    scope.io = *io;
+                    if !scope.fixed {
+                        scope.io = *io;
+                    }
                     self.read_one(attr, format!("[{i}]"), array, scope, io)?;
                     if (io.pos, io.bits) == before {
                         return self.stop_array(
@@ -767,14 +906,18 @@ impl<'a> Parser<'a> {
                 let mut i = 0;
                 loop {
                     scope.index = Some(i);
-                    scope.io = *io;
+                    if !scope.fixed {
+                        scope.io = *io;
+                    }
                     scope.it = None;
                     let item = self.read_one(attr, format!("[{i}]"), array, scope, io)?;
                     let it = match self.node_val(item) {
                         Ok(v) => v,
                         Err(e) => return self.stop_array(array, format!("repeat-until: {e}")),
                     };
-                    scope.io = *io;
+                    if !scope.fixed {
+                        scope.io = *io;
+                    }
                     scope.it = Some(it);
                     match self.eval_bool(e, scope) {
                         Ok(true) => return Ok(()),
@@ -792,13 +935,98 @@ impl<'a> Parser<'a> {
         Err(Stop::Failed)
     }
 
-    /// Raw bytes at `at` as a field's value.
-    fn raw(&self, at: u64, len: u64) -> Value {
+    /// Raw bytes at `at` of the source `src` as a field's value.
+    fn raw(&self, src: usize, at: u64, len: u64) -> Value {
         Value::Bytes {
             at: Some(at),
             len,
-            head: self.buffer.slice(at..at + len.min(SHOWN as u64)),
+            head: self.data(src, at..at + len.min(SHOWN as u64)),
         }
+    }
+
+    /// Decode the bytes `range` of the source `src` as `process` says,
+    /// within [`Limits::decode`].
+    fn decode(
+        &mut self,
+        process: &Process,
+        src: usize,
+        range: Range<u64>,
+        scope: &Scope,
+    ) -> Result<Vec<u8>, String> {
+        let limit = self.limits.decode;
+        let left = limit.saturating_sub(self.decoded);
+        let len = range.end - range.start;
+        if len > left {
+            return Err(format!(
+                "{len} bytes is more than the {limit} bytes seize decodes in one parse"
+            ));
+        }
+        let rotate = |p: &mut Self, e: &Expr, left: bool| -> Result<u32, String> {
+            let n = p.eval(e, scope).and_then(|v| int(&v))?;
+            let n = n.rem_euclid(8) as u32;
+            Ok(if left { n } else { (8 - n) % 8 })
+        };
+        let mut bytes = match process {
+            Process::Other(name) => {
+                return Err(format!(
+                    "'{name}' is a processor written for Kaitai's compiled parsers"
+                ))
+            }
+            Process::Zlib => Vec::new(),
+            Process::Xor(e) => {
+                let key = match self.eval(e, scope)? {
+                    Val::Int(n) => vec![n as u8],
+                    Val::Bytes(key) => key,
+                    // `[0x12, 0x34]`: Kaitai's bytes literal.
+                    Val::Array(items) => items
+                        .iter()
+                        .map(|v| int(v).map(|n| n as u8))
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| format!("xor: {e}"))?,
+                    other => {
+                        return Err(format!("xor: needs an int or bytes, not {}", kind(&other)))
+                    }
+                };
+                if key.is_empty() {
+                    return Err("xor: the key is empty".into());
+                }
+                let mut bytes = self.data(src, range.clone());
+                for (b, k) in bytes.iter_mut().zip(key.iter().cycle()) {
+                    *b ^= k;
+                }
+                bytes
+            }
+            Process::Rol(e) | Process::Ror(e) => {
+                let by = rotate(self, e, matches!(process, Process::Rol(_)))?;
+                let mut bytes = self.data(src, range.clone());
+                for b in &mut bytes {
+                    *b = b.rotate_left(by);
+                }
+                bytes
+            }
+        };
+        if *process == Process::Zlib {
+            let raw = self.data(src, range);
+            let room = (left - len) as usize;
+            bytes = match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw, room) {
+                Ok(bytes) => bytes,
+                Err(e) if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+                    return Err(format!(
+                        "it unpacks to more than the {limit} bytes seize decodes in one parse"
+                    ))
+                }
+                Err(_) => return Err("not zlib data, or cut short".into()),
+            };
+        }
+        self.decoded += len + bytes.len() as u64;
+        Ok(bytes)
+    }
+
+    /// Keep `bytes`, decoded by the field `owner`, as a source to read
+    /// from.
+    fn keep(&mut self, owner: usize, bytes: Vec<u8>) -> usize {
+        self.streams.push((owner, bytes));
+        self.streams.len()
     }
 
     /// Read one field (or one item of a repeat) as `name` under `parent`;
@@ -811,7 +1039,7 @@ impl<'a> Parser<'a> {
         scope: &Scope,
         io: &mut Io,
     ) -> Result<usize, Stop> {
-        let mut node = self.blank(name, type_text(&attr.ty), io.pos, parent, attr.doc.clone());
+        let mut node = self.blank(name, type_text(&attr.ty), io, parent, attr.doc.clone());
         let tref: &'a TypeRef = match &attr.ty {
             TypeRef::Switch { on, cases } => match self.switch(on, cases, scope) {
                 Ok(Some(t)) => t,
@@ -902,7 +1130,7 @@ impl<'a> Parser<'a> {
             Some(n) if n <= io.left() => {
                 let start = io.pos;
                 node.range = start..start + n;
-                node.value = self.raw(start, n);
+                node.value = self.raw(io.src, start, n);
                 node.problem = Some(why);
                 io.pos += n;
                 self.push(node)
@@ -927,14 +1155,6 @@ impl<'a> Parser<'a> {
         scope: &Scope,
         io: &mut Io,
     ) -> Result<usize, Stop> {
-        if let Some(p) = &attr.process {
-            return self.read_opaque(
-                node,
-                size,
-                io,
-                format!("not decoded: process '{p}' is not supported yet"),
-            );
-        }
         let Some(path) = self.resolve_type(&scope.ty, name) else {
             let imports = &self.specs[scope.ty.spec].imports;
             let mut why = format!("there is no type '{name}'");
@@ -962,35 +1182,99 @@ impl<'a> Parser<'a> {
                 Err(e) => return self.fail(node, format!("param {id}: {e}")),
             }
         }
+        let parent = match &attr.parent {
+            Some(e) => match self.eval(e, scope) {
+                Ok(Val::Struct(i)) => Some(Some(i)),
+                Ok(Val::Bool(false)) => Some(None),
+                Ok(other) => {
+                    return self.fail(
+                        node,
+                        format!("parent: needs a struct, not {}", kind(&other)),
+                    )
+                }
+                Err(e) => return self.fail(node, format!("parent: {e}")),
+            },
+            None => None,
+        };
         node.value = Value::Struct;
         io.bits = None;
-        match size {
-            Some(n) if n > io.left() => {
-                node.range = io.pos..io.end;
-                let left = io.left();
-                self.fail(node, eof(n, left))
+        // Read from a window of the stream when its size or a terminator
+        // says where it ends.
+        let term = attr.terminator.map(|t| (t, 1));
+        if size.is_none() && term.is_none() {
+            let index = self.push(node)?;
+            self.parent_next = parent;
+            self.fill(index, path, io, params)?;
+            return Ok(index);
+        }
+        let (value, end) = match self.extent(attr, term, size, io) {
+            Ok(place) => place,
+            Err((range, why)) => {
+                node.range = range;
+                return self.fail(node, why);
             }
-            Some(n) => {
-                let index = self.push(node)?;
-                let mut window = Io {
-                    start: io.pos,
-                    end: io.pos + n,
-                    pos: io.pos,
-                    bits: None,
-                };
-                io.pos += n;
-                let outcome = self.fill(index, path, &mut window, params);
-                self.nodes[index].range = window.start..window.end;
-                match outcome {
-                    Err(Stop::Capped) => Err(Stop::Capped),
-                    _ => Ok(index),
+        };
+        let after = Io { pos: end, ..*io };
+        let mut window = Io {
+            src: io.src,
+            start: value.start,
+            end: value.end,
+            pos: value.start,
+            bits: None,
+        };
+        if let Some(process) = &attr.process {
+            // Its arguments see the stream as it is after the bytes.
+            let mut scope = scope.clone();
+            if !scope.fixed {
+                scope.io = after;
+            }
+            let bytes = match self.decode(process, io.src, value.clone(), &scope) {
+                Ok(bytes) => bytes,
+                Err(why) => {
+                    return self.read_opaque(
+                        node,
+                        Some(end - io.pos),
+                        io,
+                        format!("not decoded: {why}"),
+                    )
                 }
-            }
-            None => {
-                let index = self.push(node)?;
-                self.fill(index, path, io, params)?;
-                Ok(index)
-            }
+            };
+            node.ty = format!("{} ({})", node.ty, process.name());
+            window = Io {
+                src: 0,
+                start: 0,
+                end: bytes.len() as u64,
+                pos: 0,
+                bits: None,
+            };
+            let index = self.push(node)?;
+            window.src = self.keep(index, bytes);
+            self.parent_next = parent;
+            return self.fill_window(index, path, window, params, io.pos..end, io);
+        }
+        let index = self.push(node)?;
+        self.parent_next = parent;
+        self.fill_window(index, path, window, params, io.pos..end, io)
+    }
+
+    /// Read the type `path` into the struct `index` from `window`, which
+    /// covers `range` of `io`; `io` goes on after it whatever happens
+    /// inside.
+    fn fill_window(
+        &mut self,
+        index: usize,
+        path: TyPath,
+        mut window: Io,
+        params: Vec<(String, Val)>,
+        range: Range<u64>,
+        io: &mut Io,
+    ) -> Result<usize, Stop> {
+        io.pos = range.end;
+        let outcome = self.fill(index, path, &mut window, params);
+        self.nodes[index].range = range;
+        match outcome {
+            Err(Stop::Capped) => Err(Stop::Capped),
+            _ => Ok(index),
         }
     }
 
@@ -1024,7 +1308,7 @@ impl<'a> Parser<'a> {
             node.problem = Some(eof(n, io.left()));
             return None;
         }
-        let bytes = self.buffer.slice(io.pos..io.pos + n);
+        let bytes = self.data(io.src, io.pos..io.pos + n);
         node.range = io.pos..io.pos + n;
         io.pos += n;
         Some(bytes)
@@ -1122,7 +1406,7 @@ impl<'a> Parser<'a> {
             return self.fail(node, format!("needs {width} {unit}, but only {left} left"));
         }
         let from = first / 8;
-        let bytes = self.buffer.slice(from..last.div_ceil(8));
+        let bytes = self.data(io.src, from..last.div_ceil(8));
         let mut value: u128 = 0;
         for k in 0..width as u64 {
             let bit = first + k;
@@ -1181,8 +1465,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Where `byte` first is in `range`.
-    fn scan(&self, range: Range<u64>, byte: u8) -> Option<u64> {
+    /// Where `byte` first is in `range` of the source `src`.
+    fn scan(&self, src: usize, range: Range<u64>, byte: u8) -> Option<u64> {
+        if src != 0 {
+            let found = memchr::memchr(byte, &self.data(src, range.clone()));
+            return found.map(|i| range.start + i as u64);
+        }
         let mut at = range.start;
         for chunk in self.buffer.chunks(range) {
             if let Some(i) = memchr::memchr(byte, chunk) {
@@ -1195,11 +1483,81 @@ impl<'a> Parser<'a> {
 
     /// `range` without the `pad` bytes at its end (looking back at most
     /// [`Limits::scan`] bytes).
-    fn strip_right(&self, range: Range<u64>, pad: u8) -> u64 {
+    fn strip_right(&self, src: usize, range: Range<u64>, pad: u8) -> u64 {
         let from = range.end.saturating_sub(self.limits.scan).max(range.start);
-        let tail = self.buffer.slice(from..range.end);
+        let tail = self.data(src, from..range.end);
         let kept = tail.iter().rposition(|&b| b != pad).map_or(0, |i| i + 1);
         from + kept as u64
+    }
+
+    /// Where a field's value is, and where its stream goes on after it,
+    /// from its size, its terminator (a byte, `unit` of them on a
+    /// boundary of `unit`) and its pad-right; or the bytes to show and why
+    /// it cannot be read.
+    fn extent(
+        &self,
+        attr: &Attr,
+        terminator: Option<(u8, u64)>,
+        size: Option<u64>,
+        io: &Io,
+    ) -> Result<(Range<u64>, u64), (Range<u64>, String)> {
+        let start = io.pos;
+        let scan = self.limits.scan;
+        match size {
+            Some(n) if n > io.left() => Err((start..io.end, eof(n, io.left()))),
+            Some(n) => {
+                let mut value = start..start + n;
+                // A terminator ends it where it is found; only without one
+                // is the padding stripped.
+                let found = terminator.and_then(|(t, unit)| {
+                    let within = start..value.end.min(start.saturating_add(scan));
+                    self.scan_unit(io.src, within, t, unit).map(|at| (at, unit))
+                });
+                match (found, attr.pad_right) {
+                    (Some((at, unit)), _) => value.end = if attr.include { at + unit } else { at },
+                    (None, Some(pad)) => value.end = self.strip_right(io.src, value.clone(), pad),
+                    (None, None) => {}
+                }
+                Ok((value, start + n))
+            }
+            None => {
+                let Some((t, unit)) = terminator else {
+                    return Err((
+                        start..start,
+                        "nothing says how long it is: no case of the switch matched, and it has no size".into(),
+                    ));
+                };
+                let limit = io.end.min(start.saturating_add(scan));
+                match self.scan_unit(io.src, start..limit, t, unit) {
+                    Some(at) => Ok((
+                        start..if attr.include { at + unit } else { at },
+                        if attr.consume { at + unit } else { at },
+                    )),
+                    None if limit == io.end && !attr.eos_error => Ok((start..io.end, io.end)),
+                    None if limit == io.end => Err((
+                        start..io.end,
+                        format!("no terminator 0x{t:02x} before the end"),
+                    )),
+                    None => Err((
+                        start..limit,
+                        format!("no terminator 0x{t:02x} in the first {scan} bytes"),
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Where `unit` bytes `byte` first are in `range` of the source `src`,
+    /// on a boundary of `unit` from its start.
+    fn scan_unit(&self, src: usize, range: Range<u64>, byte: u8, unit: u64) -> Option<u64> {
+        if unit == 1 {
+            return self.scan(src, range, byte);
+        }
+        let bytes = self.data(src, range.clone());
+        bytes
+            .chunks_exact(unit as usize)
+            .position(|c| c.iter().all(|&b| b == byte))
+            .map(|i| range.start + i as u64 * unit)
     }
 
     fn read_bytes(
@@ -1217,65 +1575,62 @@ impl<'a> Parser<'a> {
             TypeRef::Strz => Some(attr.terminator.unwrap_or(0)),
             _ => attr.terminator,
         };
-        let (value, end) = match size {
-            Some(n) if n > io.left() => {
-                node.range = start..io.end;
-                let left = io.left();
-                return self.fail(node, eof(n, left));
-            }
-            Some(n) => {
-                let mut value = start..start + n;
-                if let Some(pad) = attr.pad_right {
-                    value.end = self.strip_right(value.clone(), pad);
-                }
-                if let Some(t) = terminator {
-                    let within =
-                        value.start..value.end.min(value.start.saturating_add(self.limits.scan));
-                    if let Some(at) = self.scan(within, t) {
-                        value.end = if attr.include { at + 1 } else { at };
-                    }
-                }
-                (value, start + n)
-            }
-            None => {
-                let Some(t) = terminator else {
-                    return self.fail(node, "nothing says how long it is: no case of the switch matched, and it has no size");
-                };
-                let limit = io.end.min(start.saturating_add(self.limits.scan));
-                match self.scan(start..limit, t) {
-                    Some(at) => (
-                        start..if attr.include { at + 1 } else { at },
-                        if attr.consume { at + 1 } else { at },
-                    ),
-                    None if limit == io.end && !attr.eos_error => (start..io.end, io.end),
-                    None if limit == io.end => {
-                        node.range = start..io.end;
-                        return self.fail(node, format!("no terminator 0x{t:02x} before the end"));
-                    }
-                    None => {
-                        node.range = start..limit;
-                        let scan = self.limits.scan;
-                        return self.fail(
-                            node,
-                            format!("no terminator 0x{t:02x} in the first {scan} bytes"),
-                        );
-                    }
-                }
+        // Text in UTF-16 ends at a terminator of two bytes, on a boundary
+        // of two.
+        let encoding = attr.encoding.as_deref().or(self.meta(&scope.ty).1);
+        let unit = match (tref, encoding.map(|e| e.to_ascii_uppercase())) {
+            (TypeRef::Str | TypeRef::Strz, Some(e)) if e.starts_with("UTF-16") => 2,
+            _ => 1,
+        };
+        let (value, end) = match self.extent(attr, terminator.map(|t| (t, unit)), size, io) {
+            Ok(place) => place,
+            Err((range, why)) => {
+                node.range = range;
+                return self.fail(node, why);
             }
         };
         io.pos = end;
         node.range = start..end;
-        let len = value.end - value.start;
+        let src = io.src;
+        // What the value is read from: the bytes in place, or what process
+        // made of them.
+        let mut decoded = None;
+        if let Some(process) = &attr.process {
+            // Its arguments see the stream as it is after the bytes.
+            let mut scope = scope.clone();
+            if !scope.fixed {
+                scope.io = *io;
+            }
+            match self.decode(process, src, value.clone(), &scope) {
+                Ok(bytes) => {
+                    node.ty = format!("{} ({})", node.ty, process.name());
+                    decoded = Some(bytes);
+                }
+                Err(why) => node.problem = Some(format!("not decoded: {why}")),
+            }
+        }
+        let len = decoded
+            .as_ref()
+            .map_or(value.end - value.start, |d| d.len() as u64);
+        let shown = |p: &Self| match &decoded {
+            Some(d) => Value::Bytes {
+                at: None,
+                len,
+                head: d[..d.len().min(SHOWN)].to_vec(),
+            },
+            None => p.raw(src, value.start, len),
+        };
         node.value = match tref {
             TypeRef::Str | TypeRef::Strz => {
-                let bytes = self
-                    .buffer
-                    .slice(value.start..value.start + len.min(STR_KEEP));
+                let bytes = match &decoded {
+                    Some(d) => d[..d.len().min(STR_KEEP as usize)].to_vec(),
+                    None => self.data(src, value.start..value.start + len.min(STR_KEEP)),
+                };
                 match attr.encoding.as_deref().or(self.meta(&scope.ty).1) {
                     None => {
                         node.problem =
                             Some("a str needs an encoding: set encoding on it or in meta".into());
-                        self.raw(value.start, len)
+                        shown(self)
                     }
                     Some(encoding) => match decode(&bytes, encoding) {
                         Ok(text) => Value::Str {
@@ -1284,25 +1639,25 @@ impl<'a> Parser<'a> {
                         },
                         Err(why) => {
                             node.problem = Some(why);
-                            self.raw(value.start, len)
+                            shown(self)
                         }
                     },
                 }
             }
-            _ => self.raw(value.start, len),
+            _ => shown(self),
         };
-        if let Some(p) = &attr.process {
-            node.problem
-                .get_or_insert(format!("not decoded: process '{p}' is not supported yet"));
-        }
         if let Some(expected) = &attr.contents {
-            let found = self.buffer.slice(value.clone());
+            let found = self.data(src, value.clone());
             if &found != expected {
                 let why = format!("expected {}, found {}", hex(expected), hex(&found));
                 return self.fail(node, why);
             }
         }
-        self.push(node)
+        let index = self.push(node)?;
+        if let Some(bytes) = decoded {
+            self.keep(index, bytes);
+        }
+        Ok(index)
     }
 
     fn check_valid(&mut self, index: usize, valid: &Valid, scope: &Scope) -> Result<(), Stop> {
@@ -1360,6 +1715,9 @@ impl<'a> Parser<'a> {
 
     /// The struct a struct is inside, past any array.
     fn parent_struct(&self, index: usize) -> Option<usize> {
+        if let Some(parent) = self.info[index].as_ref().and_then(|f| f.parent) {
+            return parent;
+        }
         let mut at = self.nodes[index].parent;
         while let Some(i) = at {
             if self.info[i].is_some() {
@@ -1383,18 +1741,22 @@ impl<'a> Parser<'a> {
                     node.name
                 ))
             }
+            Value::Bytes { len, .. } if *len > EXPR_BYTES => {
+                return Err(format!(
+                    "'{}' is too long to use in an expression",
+                    node.name
+                ))
+            }
             Value::Bytes {
                 at: Some(at), len, ..
             } => {
-                if *len > EXPR_BYTES {
-                    return Err(format!(
-                        "'{}' is too long to use in an expression",
-                        node.name
-                    ));
-                }
-                Val::Bytes(self.buffer.slice(*at..at + len))
+                let src = node.decoded.and_then(|o| self.stream_of(o)).unwrap_or(0);
+                Val::Bytes(self.data(src, *at..at + len))
             }
-            Value::Bytes { at: None, head, .. } => Val::Bytes(head.clone()),
+            Value::Bytes { at: None, head, .. } => match self.stream_of(index) {
+                Some(src) => Val::Bytes(self.streams[src - 1].1.clone()),
+                None => Val::Bytes(head.clone()),
+            },
             Value::Enum { value, name } => Val::Enum(*value, name.clone()),
             Value::Struct => Val::Struct(index),
             Value::Array(_) => Val::Array(
@@ -1403,7 +1765,8 @@ impl<'a> Parser<'a> {
                     .map(|&c| self.node_val(c))
                     .collect::<Result<_, _>>()?,
             ),
-            Value::Text(_) | Value::Missing => return Err(format!("'{}' has no value", node.name)),
+            Value::Missing => return Err(absent(&node.name)),
+            Value::Text(_) => return Err(format!("'{}' has no value", node.name)),
         })
     }
 
@@ -1488,6 +1851,23 @@ impl<'a> Parser<'a> {
                 let i = int(&self.eval(i, s)?)?;
                 index(v, i)?
             }
+            Expr::SizeOf { ty, bits } => {
+                let not_fixed = || format!("the size of '{ty}' is not fixed");
+                let total = match super::ksy::type_ref(ty, "") {
+                    Ok(TypeRef::Int { width, .. } | TypeRef::Float { width, .. }) => {
+                        width as u64 * 8
+                    }
+                    Ok(TypeRef::Bits { width, .. }) => width as u64,
+                    Ok(TypeRef::User { name, .. }) => {
+                        let path = self
+                            .resolve_type(&s.ty, &name)
+                            .ok_or_else(|| format!("there is no type '{name}'"))?;
+                        static_bits(self, &path, 0).ok_or_else(not_fixed)?
+                    }
+                    _ => return Err(not_fixed()),
+                };
+                Val::Int(if *bits { total } else { total.div_ceil(8) } as i128)
+            }
         })
     }
 
@@ -1518,10 +1898,12 @@ impl<'a> Parser<'a> {
                     if instance {
                         return match self.instance_value(i, name)? {
                             Some(v) => Ok(v),
-                            None => Err(format!("'{name}' is not present (its if is false)")),
+                            None => Err(absent(name)),
                         };
                     }
-                    if spec.seq.iter().any(|a| a.id == name) {
+                    if spec.seq.iter().any(|a| a.id == name) && frame.done {
+                        Err(absent(name))
+                    } else if spec.seq.iter().any(|a| a.id == name) {
                         Err(format!(
                             "'{name}' was not read: its if was false, or it comes later"
                         ))
@@ -1533,7 +1915,7 @@ impl<'a> Parser<'a> {
             Val::Io(io) => match name {
                 "size" => Ok(Val::Int((io.end - io.start) as i128)),
                 "pos" => Ok(Val::Int((io.pos - io.start) as i128)),
-                "eof" => Ok(Val::Bool(io.pos >= io.end)),
+                "eof" => Ok(Val::Bool(io.eof())),
                 _ => Err(format!("_io has no '{name}'")),
             },
             other => method(other, name, &[]),
@@ -1544,6 +1926,12 @@ impl<'a> Parser<'a> {
 /// The bytes a type always takes, if its fields fix them: numbers,
 /// fixed sizes and counts, and types of such fields.
 fn static_size(p: &Parser, ty: &TyPath, depth: usize) -> Option<u64> {
+    static_bits(p, ty, depth).map(|bits| bits.div_ceil(8))
+}
+
+/// The bits a type always takes: as [`static_size`], but a type of bit
+/// fields alone counts its bits, not the bytes they begin.
+fn static_bits(p: &Parser, ty: &TyPath, depth: usize) -> Option<u64> {
     if depth > 16 {
         return None;
     }
@@ -1577,7 +1965,11 @@ fn static_size(p: &Parser, ty: &TyPath, depth: usize) -> Option<u64> {
         }
         bits = bits.div_ceil(8) * 8 + count * one * 8;
     }
-    Some(bits.div_ceil(8))
+    Some(bits)
+}
+
+fn bytes_of(ints: Vec<i128>) -> Vec<u8> {
+    ints.into_iter().map(|n| n as u8).collect()
 }
 
 /// Bytes as a number in `order`.
@@ -1838,6 +2230,14 @@ fn binary(op: Binary, a: Val, b: Val) -> Result<Val, String> {
 }
 
 fn method(v: Val, name: &str, args: &[Val]) -> Result<Val, String> {
+    // `[0x41, 0x42].to_s(...)`: a list of bytes is bytes.
+    let v = match v {
+        Val::Array(items) if name == "to_s" => match items.iter().map(int).collect() {
+            Ok(bytes) => Val::Bytes(bytes_of(bytes)),
+            Err(_) => Val::Array(items),
+        },
+        v => v,
+    };
     let count = |n: usize| -> Result<Val, String> { Ok(Val::Int(n as i128)) };
     let empty = || format!("'{name}' of an empty list");
     match (&v, name, args) {

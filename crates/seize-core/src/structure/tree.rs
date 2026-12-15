@@ -10,7 +10,8 @@ pub struct Node {
     pub name: String,
     /// What it was read as: `u4le`, `str`, `b3`, a type's name, `u1[]`.
     pub ty: String,
-    /// The bytes it covers. Empty for a value instance.
+    /// The bytes it covers: in the file, or for a field read from decoded
+    /// bytes, in those. Empty for a value instance.
     pub range: Range<u64>,
     /// For a bit field, the bits it covers, counted from the start of the
     /// file (bit 0 is the first byte's first bit as the field reads them).
@@ -22,6 +23,11 @@ pub struct Node {
     pub parent: Option<usize>,
     pub children: Vec<usize>,
     pub depth: usize,
+    /// For a field read from bytes a `process` decoded: the field that
+    /// decoded them. Its `range` (and `bits`) count in those bytes, so it
+    /// has no place of its own in the file; [`Tree::place`] gives the
+    /// bytes it stands for.
+    pub decoded: Option<usize>,
 }
 
 /// A field's value.
@@ -75,7 +81,7 @@ pub struct Tree {
 impl Tree {
     pub(crate) fn new(format: String, nodes: Vec<Node>, stopped: Option<String>) -> Tree {
         let mut order: Vec<usize> = (0..nodes.len())
-            .filter(|&i| !nodes[i].range.is_empty())
+            .filter(|&i| !nodes[i].range.is_empty() && nodes[i].decoded.is_none())
             .collect();
         order.sort_by_key(|&i| (nodes[i].range.start, nodes[i].depth));
         let mut furthest = 0;
@@ -99,7 +105,42 @@ impl Tree {
         self.nodes.first()
     }
 
-    /// Every node with bytes in `range`, by where they start.
+    /// The bytes of the file a node stands for: its own, or for a field
+    /// read from decoded bytes, those of the field that decoded them.
+    pub fn place(&self, index: usize) -> Range<u64> {
+        let mut at = index;
+        while let Some(owner) = self.nodes[at].decoded {
+            at = owner;
+        }
+        self.nodes[at].range.clone()
+    }
+
+    /// Where a node is, as words: `4 bytes at 0x10`, `3 bits at 0x2.5`,
+    /// `worked out, not read`, or for a field read from decoded bytes,
+    /// `4 bytes at 0x10 of what chunk.data decoded`.
+    pub fn place_text(&self, index: usize) -> String {
+        let node = &self.nodes[index];
+        let mut text = match &node.bits {
+            Some(b) => {
+                let n = b.end - b.start;
+                let unit = if n == 1 { "bit" } else { "bits" };
+                format!("{n} {unit} at {:#x}.{}", b.start / 8, b.start % 8)
+            }
+            None if node.range.is_empty() => return "worked out, not read".into(),
+            None => {
+                let n = node.range.end - node.range.start;
+                let unit = if n == 1 { "byte" } else { "bytes" };
+                format!("{n} {unit} at {:#x}", node.range.start)
+            }
+        };
+        if let Some(owner) = node.decoded {
+            text.push_str(&format!(" of what {} decoded", self.path(owner)));
+        }
+        text
+    }
+
+    /// Every node with bytes of the file in `range`, by where they start
+    /// (fields read from decoded bytes are not among them).
     pub fn overlapping(&self, range: Range<u64>) -> impl Iterator<Item = usize> + '_ {
         let first = self.reach.partition_point(|&end| end <= range.start);
         self.order[first..]

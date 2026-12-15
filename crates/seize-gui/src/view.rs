@@ -429,20 +429,7 @@ fn fields(app: &App, p: Palette) -> Column<'_, Message> {
     }
     if let Some(i) = picked.or_else(|| tree.problems().next()) {
         let node = &tree.nodes[i];
-        let place = match &node.bits {
-            Some(b) => format!(
-                "{} bits at {:#x}.{}",
-                b.end - b.start,
-                b.start / 8,
-                b.start % 8
-            ),
-            None if node.range.is_empty() => "worked out, not read".into(),
-            None => format!(
-                "{} bytes at {:#x}",
-                node.range.end - node.range.start,
-                node.range.start
-            ),
-        };
+        let place = tree.place_text(i);
         let mut about = column![
             text(tree.path(i))
                 .size(12)
