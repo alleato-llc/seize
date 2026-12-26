@@ -1,0 +1,26 @@
+---
+// A screenshot in both appearances; CSS shows the one matching the theme.
+// The files are written by ../scripts/site-shots.sh.
+interface Props {
+  name: string;
+  alt: string;
+  lazy?: boolean;
+}
+
+const { name, alt, lazy = false } = Astro.props;
+---
+
+<div class="shot-frame">
+  {
+    ["light", "dark"].map((look) => (
+      <img
+        class={`shot-${look}`}
+        src={`/screenshots/${name}-${look}.webp`}
+        width="1920"
+        height="1200"
+        loading={lazy ? "lazy" : "eager"}
+        alt={alt}
+      />
+    ))
+  }
+</div>

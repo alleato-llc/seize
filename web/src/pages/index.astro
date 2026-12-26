@@ -1,0 +1,315 @@
+---
+import Layout from "../layouts/Layout.astro";
+import Shot from "../components/Shot.astro";
+// The terminal editor's real screen, written by ../scripts/site-shots.sh.
+import terminal from "../generated/tui.html?raw";
+
+// The single source for the repository URL. Update it here once it is published.
+const REPO = "https://github.com/alleato-llc/seize";
+
+const frontends = [
+  {
+    name: "seize-gui",
+    badge: "window",
+    body: "The grid, the inspector and the file's fields side by side. Drop a file on it to open it. It follows the system's light or dark appearance.",
+  },
+  {
+    name: "seize tui",
+    badge: "terminal",
+    body: "The same grid, inspector, fields, find and go to, for when there is no window: over SSH, say. Copies also reach your own terminal's clipboard.",
+  },
+  {
+    name: "seize",
+    badge: "command line",
+    body: "dump, find, diff, patch, inspect, parse and more. Results on stdout, everything else on stderr, exit codes a script can use, and JSON where a script would read it.",
+  },
+];
+
+const editing = [
+  {
+    name: "Overwrite or Insert",
+    body: "Overwrite keeps every byte where it is, the safe mode for patching a binary: Delete and Cut are refused. Insert is where bytes come and go.",
+  },
+  {
+    name: "Data inspector",
+    body: "The bytes at the cursor as u8 to i64, f32, f64, LEB128, UTF-8, Unix time and a GUID, in either byte order. Select a value to read from its start; readings wider than the selection fade.",
+  },
+  {
+    name: "Find",
+    body: "Hex with ?? for any byte, text in either case, or UTF-16. Matches are highlighted, and Find next goes round the end.",
+  },
+  {
+    name: "Go to takes arithmetic",
+    body: "0x200 + 4*3, end - 16, or +4k from the cursor. The command line takes the same expressions for its offsets.",
+  },
+  {
+    name: "Copy as",
+    body: "Hex, a C, Rust or Python literal, base64 or text. Paste hex in the hex column and text in the text column.",
+  },
+  {
+    name: "Bytes colored by kind",
+    body: "Zero, text, whitespace, control and high bytes each have a color, so structure shows before you read it. Edited bytes are underlined.",
+  },
+];
+
+const keys = [
+  ["Tab", "hex or text column"],
+  ["⌘I", "Overwrite or Insert"],
+  ["⌘F  ⌘G  ⇧⌘G", "find, next, previous"],
+  ["⌘L", "go to"],
+  ["⌘C  ⇧⌘C", "copy, copy as"],
+  ["⌘Z  ⇧⌘Z", "undo, redo"],
+  ["⌘T", "fields or inspector"],
+  ["⌥↑  ⌥↓", "previous, next field"],
+  ["⌘E", "select the field, then the one around it"],
+  ["⇧ arrows, drag", "select"],
+];
+
+// The formats of crates/seize-core/formats, in the README's words.
+const formats = [
+  ["Images", "PNG, GIF, BMP, TGA, ICO, EXIF, ICC profiles"],
+  ["Programs", "ELF, Mach-O, PE, Java class"],
+  ["Archives", "ZIP, gzip, cpio"],
+  ["Data", "SQLite, dBase, ASN.1 DER"],
+  ["Sound", "AU, and RIFF, the container of WAV"],
+];
+---
+
+<Layout
+  title="seize: a no-frills hex editor"
+  description="A no-frills hex editor for developers: a window, a terminal editor and a command line on one Rust core. Maps files instead of loading them, saves atomically, and names a file's fields from Kaitai Struct formats."
+>
+  <section class="hero">
+    <div class="wrap">
+      <span class="eyebrow">Hex editor · window, terminal, command line · Rust</span>
+      <h1>seize</h1>
+      <p class="tagline">A no-frills hex editor, for developers.</p>
+      <p class="lead">
+        <em>Seize</em> is sixteen in French. Open a file of any size, see what
+        its bytes mean, change the ones you came for, and save without putting
+        the original at risk.
+      </p>
+      <div class="cta">
+        <a class="btn primary" href={REPO}>View the source</a>
+        <a class="btn ghost" href="#build">Build it</a>
+      </div>
+
+      <Shot
+        name="fields"
+        alt="The seize window with a PNG open: the hex grid on the left with each field's bytes shaded, and on the right the file's fields by name, the image's width picked and its four bytes highlighted."
+      />
+      <p class="shot-caption">
+        seize's own icon, open in seize. The cursor is on the image's width.
+      </p>
+    </div>
+  </section>
+
+  <section id="frontends">
+    <div class="wrap">
+      <h2>Three ways in, one editor</h2>
+      <p class="sub">
+        What a key does, what a selection covers and how a pattern is read are
+        decided in one library. The window, the terminal and the command line
+        only ask it.
+      </p>
+      <div class="grid">
+        {
+          frontends.map((f) => (
+            <div class="card">
+              <h3>
+                {f.name}
+                <span class="badge">{f.badge}</span>
+              </h3>
+              <p>{f.body}</p>
+            </div>
+          ))
+        }
+      </div>
+
+      <h3 class="part">In the terminal</h3>
+      <pre class="terminal mono" tabindex="0" aria-label="The terminal editor with the same PNG open"><code set:html={terminal} /></pre>
+    </div>
+  </section>
+
+  <section id="editing">
+    <div class="wrap">
+      <h2>The parts you reach for</h2>
+      <p class="sub">
+        Find it, read it, change it. Undo takes back a run of typing at a time,
+        and still works after a save.
+      </p>
+      <div class="grid">
+        {
+          editing.map((e) => (
+            <div class="card">
+              <h3>{e.name}</h3>
+              <p>{e.body}</p>
+            </div>
+          ))
+        }
+      </div>
+
+      <Shot
+        name="inspector"
+        lazy
+        alt="The seize window with a binary log open: every record's marker highlighted by a search for 52 45 43 ??, four edited bytes underlined, and the inspector reading the four selected bytes as a Unix time in 2026."
+      />
+      <p class="shot-caption">
+        A made-up log. The search marks every record, and the four selected
+        bytes read as a time.
+      </p>
+
+      <h3 class="part">Keys in the window</h3>
+      <dl class="keys">
+        {
+          keys.map(([key, what]) => (
+            <div>
+              <dt>{key}</dt>
+              <dd>{what}</dd>
+            </div>
+          ))
+        }
+      </dl>
+    </div>
+  </section>
+
+  <section id="fields">
+    <div class="wrap">
+      <h2>It knows what the bytes are for</h2>
+      <p class="sub">
+        seize reads a file's structure from a{" "}
+        <a href="https://kaitai.io">Kaitai Struct</a> format: a PNG's chunks,
+        an ELF's headers, a ZIP's entries, each a name over its bytes. The
+        fields follow the cursor and are read again as you edit.
+      </p>
+      <pre class="snippet mono"><code>$ seize parse seize.png -d 2
+00000000     11920  png: png
+00000000         8    magic: bytes = 89 50 4e 47 0d 0a 1a 0a (8 bytes)
+00000008         4    ihdr_len: u4be = 13 (0xd)
+0000000c         4    ihdr_type: bytes = 49 48 44 52 (4 bytes)
+00000010        13    ihdr: ihdr_chunk
+00000010         4      width: u4be = 180 (0xb4)
+00000014         4      height: u4be = 180 (0xb4)
+00000018         1      bit_depth: u1 = 8
+00000019         1      color_type: u1 = truecolor_alpha (6)
+<span class="dim">...</span></code></pre>
+
+      <h3 class="part">Built in</h3>
+      <div class="cmp-scroll">
+        <table class="cmp" style="min-width: 0;">
+          <tbody>
+            {
+              formats.map(([kind, names]) => (
+                <tr>
+                  <th scope="row">{kind}</th>
+                  <td>{names}</td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+      <p class="fine">
+        These come from the{" "}
+        <a href="https://github.com/kaitai-io/kaitai_struct_formats">Kaitai format gallery</a>.
+        For anything else, open a <code>.ksy</code> of your own, or keep it in{" "}
+        <code>~/.config/seize/formats</code>. Nothing is compiled: seize reads
+        the <code>.ksy</code> itself, and passes 307 of the 320 tests in
+        Kaitai's own suite. What it does not handle, such as processors written
+        for Kaitai's compiled parsers and Shift_JIS text, is marked on the field
+        it affects, and the rest of the file is still read.
+      </p>
+    </div>
+  </section>
+
+  <section id="cli">
+    <div class="wrap">
+      <h2>And on the command line</h2>
+      <p class="sub">
+        The same core, for scripts and quick looks. <code>find</code> exits 1
+        when nothing matches and <code>diff</code> when the files differ.
+      </p>
+      <pre class="snippet mono"><code><span class="dim"># where is it?</span>
+$ seize find seize.png '49 44 ?? 54'
+00000025
+
+<span class="dim"># as something to paste into code</span>
+$ seize as rust seize.png -s 0x10 -n 8
+[0x00, 0x00, 0x00, 0xb4, 0x00, 0x00, 0x00, 0xb4]
+
+<span class="dim"># change it, then see what changed</span>
+$ seize patch b.png 0x10 '00 00 01 00'
+seize: wrote 4 bytes at 0x10 (b.png)
+$ seize diff seize.png b.png
+00000012  2 bytes
+  - 00 b4
+  + 01 00</code></pre>
+    </div>
+  </section>
+
+  <section id="design">
+    <div class="wrap">
+      <h2>Big files, safe saves</h2>
+      <p class="sub">
+        Costs follow your edits and your screen, not the size of the file.
+      </p>
+      <div class="layers">
+        <div class="layer">
+          <div>
+            <b>The file is mapped, not read.</b>
+            <span>
+              {" "}Opening one costs the same whatever its size, and only the
+              rows on screen are read. Searching, comparing and saving go
+              through the file a window at a time.
+            </span>
+          </div>
+        </div>
+        <div class="layer">
+          <div>
+            <b>Edits sit on top of it.</b>
+            <span>
+              {" "}A piece table records what you changed, so inserting a byte
+              at the start of a large file does not move the rest. The open
+              file is never written to.
+            </span>
+          </div>
+        </div>
+        <div class="layer">
+          <div>
+            <b>A save replaces the file whole.</b>
+            <span>
+              {" "}It is written beside the original and renamed over it,
+              keeping its permissions. A save that fails partway leaves the old
+              file as it was.
+            </span>
+          </div>
+        </div>
+      </div>
+      <div class="note" style="margin-top: 1.5rem;">
+        <b>The limit of mapping.</b> If another program cuts a file short while
+        seize has it open, seize can crash and take unsaved edits with it.
+      </div>
+    </div>
+  </section>
+
+  <section id="build">
+    <div class="wrap">
+      <h2>Build and run</h2>
+      <p class="sub">
+        There are no downloads yet. seize builds from source with Rust 1.85 or
+        newer, with the sibling project rime, which draws the window, checked
+        out beside it.
+      </p>
+      <pre class="snippet mono"><code><span class="dim"># the window</span>
+cargo run --release -p seize-gui -- path/to/file
+
+<span class="dim"># the command line and the terminal editor</span>
+cargo install --path crates/seize-cli
+seize tui path/to/file</code></pre>
+      <div class="cta" style="justify-content: flex-start; margin-top: 1.5rem;">
+        <a class="btn primary" href={REPO}>Browse the code</a>
+        <a class="btn ghost" href={`${REPO}/blob/main/README.md`}>Read the docs</a>
+      </div>
+    </div>
+  </section>
+</Layout>
