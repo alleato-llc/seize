@@ -62,6 +62,13 @@ is arranged and what must stay true.
   rule for widening a field selection is `Outline::to_select`. `icon` draws `assets/icon.svg`. Built on rime: read
   `../rime/ICED.md` before writing iced code.
 
+- `web`: the landing page, an Astro site like dorado's and katydid's, with
+  its own `web/CLAUDE.md`. Its copy stays in step with `README.md`.
+  `scripts/site-shots.sh` redraws its pictures from `tests/site.rs` in
+  seize-gui and seize-tui: run it when either changes how it looks.
+  `.github/workflows/deploy-site.yml` deploys it to `seize.alleato.dev`
+  with salpa (`salpa.yaml`).
+
 Sibling path dependency: `../rime/rime`.
 
 ## Invariants
@@ -105,6 +112,9 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+`.github/workflows/ci.yml` runs exactly this on macOS (toolchain 1.99.1,
+pinned; bump it on purpose), plus `npm run build` for `web/`.
 
 Each crate has a `tests/edges.rs` beside its main tests: refusals, empty
 and exactly-full files, the ends of each number range, saves that fail.

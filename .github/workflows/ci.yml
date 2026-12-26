@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Least privilege: the job only reads code.
+permissions:
+  contents: read
+
+# A new push to the same ref supersedes the run in flight.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The gate from CLAUDE.md: format, lint, test. One job, because the three
+  # share a build.
+  rust:
+    name: fmt, clippy, test
+    # macOS, where seize is developed: the window's macOS chrome and Dock
+    # icon are built only there.
+    runs-on: macos-latest
+    env:
+      CARGO_TERM_COLOR: always
+      # The GUI is checked headless: iced's software renderer, never the
+      # runner's GPU (the tests set this too).
+      ICED_TEST_BACKEND: tiny-skia
+    steps:
+      # The GUI depends on rime by relative path (../rime), so the two are
+      # checked out side by side, as they sit on a development machine.
+      - uses: actions/checkout@v7
+        with:
+          path: seize
+      - uses: actions/checkout@v7
+        with:
+          repository: alleato-llc/rime
+          path: rime
+
+      # Pinned, not "stable": clippy runs with -D warnings, and a new lint in
+      # a new release should be adopted on purpose, not break the build.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: seize
+
+      - name: Format
+        working-directory: seize
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        working-directory: seize
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        working-directory: seize
+        run: cargo test --workspace
+
+  # The landing page builds.
+  web:
+    name: web build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run build
